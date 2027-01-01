@@ -185,6 +185,29 @@ public class Main {
                         desc = stripHtml(info.getDescription().content());
                     }
 
+                    // Fallback: parse "0:00 Chapter Title" / "1:23:45 Chapter Title" lines from description
+                    if (chapters.isEmpty() && !desc.isEmpty()) {
+                        Pattern tsPat = Pattern.compile("^(?:(\\d{1,2}):)?(\\d{1,2}):(\\d{2})\\s+[-–—:|]?\\s*(.+)$");
+                        for (String line : desc.split("\\r?\\n")) {
+                            Matcher tm = tsPat.matcher(line.trim());
+                            if (tm.matches()) {
+                                int h = tm.group(1) != null ? Integer.parseInt(tm.group(1)) : 0;
+                                int m = Integer.parseInt(tm.group(2));
+                                int s = Integer.parseInt(tm.group(3));
+                                String title = tm.group(4).trim();
+                                if (!title.isEmpty()) {
+                                    Map<String, Object> cm = new HashMap<>();
+                                    cm.put("title", title);
+                                    cm.put("startSeconds", h * 3600 + m * 60 + s);
+                                    chapters.add(cm);
+                                }
+                            }
+                        }
+                        if (chapters.size() < 2) {
+                            chapters.clear();
+                        }
+                    }
+
                     Map<String, Object> out = new HashMap<>();
                     out.put("ok", true);
                     out.put("title", info.getName());
