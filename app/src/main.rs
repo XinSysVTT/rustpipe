@@ -367,6 +367,26 @@ impl NewPipeApp {
         }
     }
 
+    fn find_subscribed_url(&self, channel_url: &str, channel_name: &str) -> Option<String> {
+        let norm = channel_url.trim_end_matches('/');
+        let target_cid = rss::extract_channel_id(norm);
+        for s in &self.subscriptions {
+            let sn = s.url.trim_end_matches('/');
+            if !norm.is_empty() && sn == norm {
+                return Some(s.url.clone());
+            }
+            if let (Some(a), Some(b)) = (target_cid, rss::extract_channel_id(sn)) {
+                if a == b {
+                    return Some(s.url.clone());
+                }
+            }
+            if !channel_name.is_empty() && s.name.eq_ignore_ascii_case(channel_name) {
+                return Some(s.url.clone());
+            }
+        }
+        None
+    }
+
     fn reload_all(&mut self) {
         self.subscriptions = self.db.list_subscriptions().unwrap_or_default();
         self.groups = self.db.list_groups().unwrap_or_default();
@@ -1531,6 +1551,7 @@ impl NewPipeApp {
     fn render_channel_page(&mut self, ui: &mut egui::Ui) {
         let mut go_back = false;
         let mut do_sub = None;
+        let mut do_unsub = None;
         let mut open_vid = None;
         let busy = self.busy;
 
@@ -1539,7 +1560,7 @@ impl NewPipeApp {
             let url = cp.info.url.clone().unwrap_or_default();
             let subs_count = fmt_count(cp.info.subscriber_count.unwrap_or(-1));
             let desc = cp.info.description.clone().unwrap_or_default();
-            let is_subbed = self.subscriptions.iter().any(|s| s.url == url);
+            let subbed_url = self.find_subscribed_url(&url, &name);
 
             ui.horizontal(|ui| {
                 if ui.button("← Back").clicked() {
@@ -1558,8 +1579,14 @@ impl NewPipeApp {
                         .size(13.0),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if is_subbed {
-                        ui.label(egui::RichText::new("Subscribed ✓").color(NP_TEXT_MUTED));
+                    if let Some(existing_url) = subbed_url {
+                        if ui
+                            .button("Subscribed ✓")
+                            .on_hover_text("Click to unsubscribe")
+                            .clicked()
+                        {
+                            do_unsub = Some((existing_url, name.clone()));
+                        }
                     } else if ui
                         .add_enabled(
                             !busy,
@@ -1625,6 +1652,11 @@ impl NewPipeApp {
         if let Some(u) = do_sub {
             self.start_subscribe(u);
         }
+        if let Some((u, n)) = do_unsub {
+            let _ = self.db.delete_subscription(&u);
+            self.reload_all();
+            self.status = format!("Unsubscribed from {n}.");
+        }
         if let Some((u, t)) = open_vid {
             self.open_video_detail(u, &t);
         }
@@ -1636,6 +1668,7 @@ impl NewPipeApp {
         let mut do_download: Option<bool> = None;
         let mut do_stop = false;
         let mut do_sub = None;
+        let mut do_unsub = None;
         let mut do_open_channel = None;
         let mut do_add_pl = None;
         let mut do_enqueue = None;
@@ -1646,6 +1679,11 @@ impl NewPipeApp {
         let active_pl = self.selected_playlist;
         let busy = self.busy;
         let is_embedded_playing = self.embedded_playing;
+        let detail_subbed_url = self.detail.as_ref().and_then(|d| {
+            let up_url = d.stream.uploader_url.as_deref().unwrap_or("");
+            let up_name = d.stream.uploader.as_deref().unwrap_or("");
+            self.find_subscribed_url(up_url, up_name)
+        });
 
         if let Some(d) = &mut self.detail {
             let tex = self.thumbs.get_or_request(&d.url);
@@ -1911,9 +1949,18 @@ impl NewPipeApp {
                                 do_open_channel = Some((up_url.clone(), uploader.clone()));
                             }
                         }
-                        if let Some(up_url) = &d.stream.uploader_url {
+                        if let Some(existing_url) = &detail_subbed_url {
                             if ui
-                                .add(
+                                .button("Subscribed ✓")
+                                .on_hover_text("Click to unsubscribe")
+                                .clicked()
+                            {
+                                do_unsub = Some((existing_url.clone(), uploader.clone()));
+                            }
+                        } else if let Some(up_url) = &d.stream.uploader_url {
+                            if ui
+                                .add_enabled(
+                                    !busy,
                                     egui::Button::new(
                                         egui::RichText::new("Subscribe")
                                             .color(egui::Color32::WHITE),
@@ -2192,6 +2239,11 @@ impl NewPipeApp {
         }
         if let Some(u) = do_sub {
             self.start_subscribe(u);
+        }
+        if let Some((u, n)) = do_unsub {
+            let _ = self.db.delete_subscription(&u);
+            self.reload_all();
+            self.status = format!("Unsubscribed from {n}.");
         }
         if let Some((u, n)) = do_open_channel {
             self.open_channel_page(u, &n);
