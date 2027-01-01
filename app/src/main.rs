@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thumbnails::ThumbnailCache;
 use updater::UpdateInfo;
 
@@ -189,6 +189,7 @@ enum BgResult {
         paused: bool,
         buffering: bool,
         buffer_percent: i64,
+        eof_reached: bool,
     },
     SponsorSkipped {
         category: String,
@@ -226,6 +227,8 @@ struct NewPipeApp {
     player_buffering: bool,
     player_buffer_pct: i64,
     video_fullscreen: bool,
+    last_mouse_activity: Instant,
+    last_mouse_pos: Option<egui::Pos2>,
     player_volume: f32,
     player_muted: bool,
     player_speed: f32,
@@ -304,6 +307,8 @@ impl NewPipeApp {
             player_buffering: false,
             player_buffer_pct: 100,
             video_fullscreen: false,
+            last_mouse_activity: Instant::now(),
+            last_mouse_pos: None,
             player_muted: false,
             player_speed: 1.0,
             tx,
@@ -473,6 +478,7 @@ impl NewPipeApp {
                         paused: st.paused,
                         buffering: st.buffering,
                         buffer_percent: st.buffer_percent,
+                        eof_reached: st.eof_reached,
                     });
 
                     if sb_enabled {
@@ -737,6 +743,7 @@ impl NewPipeApp {
                     paused,
                     buffering,
                     buffer_percent,
+                    eof_reached,
                 } => {
                     self.player_pos = pos as f64;
                     self.player_dur = duration as f64;
@@ -749,6 +756,13 @@ impl NewPipeApp {
                             if d.url == url {
                                 d.resume_seconds = pos;
                             }
+                        }
+                    }
+                    // Autoplay next video from Queue when current video finishes
+                    if eof_reached && self.settings.autoplay_queue && !self.busy {
+                        if let Some(next) = self.queue.pop_front() {
+                            self.autoplay_next = true;
+                            self.open_video_detail(next.url, &next.title);
                         }
                     }
                 }
@@ -1789,11 +1803,45 @@ impl NewPipeApp {
         if self.video_fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             toggle_fs = true;
         }
-        if is_embedded_playing
-            && !ctx.wants_keyboard_input()
-            && ctx.input(|i| i.key_pressed(egui::Key::F))
-        {
-            toggle_fs = true;
+        if is_embedded_playing && !ctx.wants_keyboard_input() {
+            let (k_f, k_space, k_left, k_right, k_up, k_down, k_m) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::F),
+                    i.key_pressed(egui::Key::Space),
+                    i.key_pressed(egui::Key::ArrowLeft),
+                    i.key_pressed(egui::Key::ArrowRight),
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::M),
+                )
+            });
+            if k_f {
+                toggle_fs = true;
+            }
+            if k_space {
+                self.player_paused = !self.player_paused;
+                thread::spawn(mpv_ipc::toggle_pause);
+            }
+            if k_left {
+                thread::spawn(|| mpv_ipc::seek_relative(-10.0));
+            }
+            if k_right {
+                thread::spawn(|| mpv_ipc::seek_relative(10.0));
+            }
+            if k_up {
+                self.player_volume = (self.player_volume + 5.0).min(100.0);
+                let v = self.player_volume;
+                thread::spawn(move || mpv_ipc::set_volume(v));
+            }
+            if k_down {
+                self.player_volume = (self.player_volume - 5.0).max(0.0);
+                let v = self.player_volume;
+                thread::spawn(move || mpv_ipc::set_volume(v));
+            }
+            if k_m {
+                self.player_muted = !self.player_muted;
+                thread::spawn(mpv_ipc::toggle_mute);
+            }
         }
         let detail_subbed_url = self.detail.as_ref().and_then(|d| {
             let up_url = d.stream.uploader_url.as_deref().unwrap_or("");
@@ -1807,6 +1855,21 @@ impl NewPipeApp {
             let uploader = d.stream.uploader.clone().unwrap_or_default();
             let dur = fmt_duration(d.stream.duration);
             let is_fs = self.video_fullscreen && is_embedded_playing;
+
+            // Cinema fullscreen auto-hide: hide bottom bar after 3s of no mouse movement
+            let show_controls = if is_fs {
+                let cur_ptr = ctx.input(|i| i.pointer.hover_pos());
+                if cur_ptr != self.last_mouse_pos {
+                    self.last_mouse_pos = cur_ptr;
+                    self.last_mouse_activity = Instant::now();
+                }
+                let near_bottom = cur_ptr
+                    .map(|p| p.y >= ctx.screen_rect().bottom() - 80.0)
+                    .unwrap_or(false);
+                near_bottom || self.last_mouse_activity.elapsed() < Duration::from_secs(3)
+            } else {
+                true
+            };
 
             if !is_fs {
                 ui.horizontal(|ui| {
@@ -1826,9 +1889,10 @@ impl NewPipeApp {
 
             ui.horizontal_top(|ui| {
                 let (player_w, player_h) = if is_fs {
+                    let bar_h = if show_controls { 62.0 } else { 0.0 };
                     (
                         ui.available_width().max(320.0),
-                        (ui.available_height() - 62.0).max(200.0),
+                        (ui.available_height() - bar_h).max(200.0),
                     )
                 } else {
                     (576.0_f32, 324.0_f32)
@@ -1851,7 +1915,8 @@ impl NewPipeApp {
                         }
                     }
 
-                    // Attached NewPipe playback control bar directly under video
+                    // Attached NewPipe playback control bar directly under video (auto-hides in cinema fullscreen)
+                    if show_controls {
                     egui::Frame::none()
                         .fill(egui::Color32::from_rgb(0x12, 0x12, 0x12))
                         .inner_margin(egui::Margin::symmetric(8.0, 6.0))
@@ -2122,6 +2187,7 @@ impl NewPipeApp {
                                 );
                             });
                         });
+                    }
                 });
 
                 if !is_fs {
@@ -3813,6 +3879,15 @@ impl eframe::App for NewPipeApp {
                         }
                         if ui
                             .checkbox(
+                                &mut self.settings.autoplay_queue,
+                                "Autoplay next video from Queue when finished",
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .checkbox(
                                 &mut self.settings.sponsorblock_enabled,
                                 "Enable SponsorBlock auto-skip by default",
                             )
@@ -3918,6 +3993,45 @@ impl eframe::App for NewPipeApp {
                                     .arg(download::downloads_dir())
                                     .spawn();
                             }
+                            ui.separator();
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Backup All Data")
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(NEWPIPE_RED),
+                                )
+                                .clicked()
+                            {
+                                let src = paths::db_path();
+                                let dst = download::downloads_dir().join("rustpipe-backup.db");
+                                match std::fs::copy(&src, &dst) {
+                                    Ok(_) => {
+                                        self.status =
+                                            format!("Backup saved to {}", dst.display());
+                                    }
+                                    Err(e) => self.status = format!("Backup failed: {e}"),
+                                }
+                            }
+                            if ui.button("Restore Backup…").clicked() {
+                                if let Some(picked) = file_dialog::pick_db_file() {
+                                    let dst = paths::db_path();
+                                    match std::fs::copy(&picked, &dst) {
+                                        Ok(_) => {
+                                            if let Ok(new_db) =
+                                                Database::open(&dst.to_string_lossy())
+                                            {
+                                                self.db = new_db;
+                                                self.reload_all();
+                                                self.status =
+                                                    "Backup restored successfully!".into();
+                                            }
+                                        }
+                                        Err(e) => self.status = format!("Restore failed: {e}"),
+                                    }
+                                }
+                            }
                         });
                     }
                 }
@@ -3925,9 +4039,24 @@ impl eframe::App for NewPipeApp {
     }
 }
 
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width: w,
+        height: h,
+    })
+}
+
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default().with_inner_size([1180.0, 760.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 760.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

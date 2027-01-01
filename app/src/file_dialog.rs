@@ -39,14 +39,10 @@ mod win_dialog {
         fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
     }
 
-    pub fn pick_json_file() -> Option<String> {
+    pub fn pick_file(filter_str: &str, title_str: &str) -> Option<String> {
         let mut file_buf = vec![0u16; 1024];
-        let filter: Vec<u16> = "JSON Files (*.json)\0*.json\0All Files (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect();
-        let title: Vec<u16> = "Select NewPipe subscriptions.json\0"
-            .encode_utf16()
-            .collect();
+        let filter: Vec<u16> = filter_str.encode_utf16().collect();
+        let title: Vec<u16> = title_str.encode_utf16().collect();
 
         let mut ofn = OpenFileNameW {
             l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
@@ -87,7 +83,24 @@ mod win_dialog {
 pub fn pick_json_file() -> Option<String> {
     #[cfg(windows)]
     {
-        win_dialog::pick_json_file()
+        win_dialog::pick_file(
+            "JSON Files (*.json)\0*.json\0All Files (*.*)\0*.*\0\0",
+            "Select NewPipe subscriptions.json\0",
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn pick_db_file() -> Option<String> {
+    #[cfg(windows)]
+    {
+        win_dialog::pick_file(
+            "SQLite Backup (*.db)\0*.db\0All Files (*.*)\0*.*\0\0",
+            "Select RustPipe Backup (.db)\0",
+        )
     }
     #[cfg(not(windows))]
     {

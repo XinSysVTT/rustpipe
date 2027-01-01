@@ -5,6 +5,7 @@ use std::fs;
 #[serde(default)]
 pub struct AppSettings {
     pub auto_refresh_subs: bool,
+    pub autoplay_queue: bool,
     pub default_quality: String,
     pub default_view_list: bool,
     pub sponsorblock_enabled: bool,
@@ -16,6 +17,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             auto_refresh_subs: false,
+            autoplay_queue: true,
             default_quality: "1080p".to_string(),
             default_view_list: false,
             sponsorblock_enabled: true,
