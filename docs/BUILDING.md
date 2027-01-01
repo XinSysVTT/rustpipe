@@ -1,6 +1,6 @@
 # Building & Portable Packaging (Windows)
 
-`newpipe-win` can be built with either system-installed tools or a completely portable `tools/` folder inside the repo root (zero system `PATH` edits required).
+`RustPipe` can be built with either system-installed tools or a completely portable `tools/` folder inside the repo root (zero system `PATH` edits required).
 
 ## Prerequisites
 
@@ -39,26 +39,26 @@ gradle shadowJar --no-daemon
 ```
 Output: `extractor-sidecar\build\libs\sidecar.jar`
 
-### 2. Build `newpipe-win.exe`
+### 2. Build `rustpipe.exe`
 ```powershell
 cd app
 cargo build --release
 ```
-Output: `app\target\release\newpipe-win.exe`
+Output: `app\target\release\rustpipe.exe`
 
-## Creating a Standalone Portable Release (`dist\newpipe-win\`)
+## Creating a Standalone Portable Release (`dist\rustpipe\`)
 
 To share a self-contained folder that anyone can extract and double-click without installing Java or mpv, trim the JDK with `jlink` (~45 MB instead of ~350 MB):
 
 ```powershell
 jlink --add-modules java.base,java.xml,java.logging,java.naming,java.desktop,jdk.crypto.ec `
       --strip-debug --no-man-pages --no-header-files --compress=2 `
-      --output dist\newpipe-win\tools\jdk
+      --output dist\rustpipe\tools\jdk
 ```
 
 Then copy:
-* `app\target\release\newpipe-win.exe` → `dist\newpipe-win\newpipe-win.exe`
-* `extractor-sidecar\build\libs\sidecar.jar` → `dist\newpipe-win\sidecar.jar`
-* `tools\mpv\` → `dist\newpipe-win\tools\mpv\`
+* `app\target\release\rustpipe.exe` → `dist\rustpipe\rustpipe.exe`
+* `extractor-sidecar\build\libs\sidecar.jar` → `dist\rustpipe\sidecar.jar`
+* `tools\mpv\` → `dist\rustpipe\tools\mpv\`
 
-`newpipe-win.exe` automatically discovers `sidecar.jar`, `tools\jdk\bin\java.exe`, and `tools\mpv\mpv.exe` right next to itself.
+`rustpipe.exe` automatically discovers `sidecar.jar`, `tools\jdk\bin\java.exe`, and `tools\mpv\mpv.exe` right next to itself.

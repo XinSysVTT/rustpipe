@@ -40,7 +40,7 @@ pub fn import_newpipe_json(path: &str, db: &Database) -> Result<usize> {
 pub fn export_newpipe_json(path: &str, db: &Database) -> Result<usize> {
     let subs = db.list_subscriptions()?;
     let backup = NewPipeBackup {
-        app_version: Some("newpipe-win-0.1.0".to_string()),
+        app_version: Some("rustpipe-0.1.0".to_string()),
         subscriptions: subs
             .into_iter()
             .map(|s| NewPipeSub {

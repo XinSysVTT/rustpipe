@@ -1910,20 +1910,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "newpipe-win"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "eframe",
- "image",
- "raw-window-handle",
- "rusqlite",
- "serde",
- "serde_json",
- "ureq",
-]
-
-[[package]]
 name = "nix"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2676,6 +2662,20 @@ dependencies = [
  "ring",
  "rustls-pki-types",
  "untrusted",
+]
+
+[[package]]
+name = "rustpipe"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "eframe",
+ "image",
+ "raw-window-handle",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]

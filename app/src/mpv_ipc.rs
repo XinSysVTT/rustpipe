@@ -1,7 +1,7 @@
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 
-const PIPE_PATH: &str = r"\\.\pipe\newpipe-win-mpv";
+const PIPE_PATH: &str = r"\\.\pipe\rustpipe-mpv";
 
 fn send_ipc_json(payload: &str) -> Option<serde_json::Value> {
     let mut pipe = OpenOptions::new()

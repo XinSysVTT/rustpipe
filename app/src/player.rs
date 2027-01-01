@@ -42,7 +42,7 @@ pub fn play_in_mpv(
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.arg("--ytdl=no")
         .arg(format!("--force-media-title={title}"))
-        .arg("--input-ipc-server=\\\\.\\pipe\\newpipe-win-mpv");
+        .arg("--input-ipc-server=\\\\.\\pipe\\rustpipe-mpv");
     if start_seconds > 5 {
         cmd.arg(format!("--start={start_seconds}"));
     }

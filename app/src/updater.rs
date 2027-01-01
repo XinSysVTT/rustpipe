@@ -3,7 +3,7 @@ use std::time::Duration;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/XinSysVTT/newpipe-win/releases/latest";
+    "https://api.github.com/repos/XinSysVTT/rustpipe/releases/latest";
 
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
@@ -39,7 +39,7 @@ pub fn check_for_update() -> Option<UpdateInfo> {
         .build();
     let resp = agent
         .get(LATEST_RELEASE_API)
-        .set("User-Agent", "newpipe-win")
+        .set("User-Agent", "rustpipe")
         .set("Accept", "application/vnd.github+json")
         .call()
         .ok()?;

@@ -1,6 +1,6 @@
 # Architecture
 
-`newpipe-win` is intentionally split into **two decoupled layers** so the desktop UI stays fast and native while YouTube extraction stays trivial to maintain.
+`RustPipe` is intentionally split into **two decoupled layers** so the desktop UI stays fast and native while YouTube extraction stays trivial to maintain.
 
 ## 1. Native Rust Frontend & Core (`app/`)
 

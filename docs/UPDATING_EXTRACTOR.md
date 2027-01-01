@@ -1,6 +1,6 @@
 # Updating NewPipeExtractor
 
-YouTube frequently changes its player JS and InnerTube endpoints. Because `newpipe-win` isolates extraction inside `sidecar.jar`, fixing YouTube breakage takes less than a minute:
+YouTube frequently changes its player JS and InnerTube endpoints. Because `RustPipe` isolates extraction inside `sidecar.jar`, fixing YouTube breakage takes less than a minute:
 
 ## Steps
 
@@ -19,6 +19,6 @@ YouTube frequently changes its player JS and InnerTube endpoints. Because `newpi
    java -jar build\libs\sidecar.jar ping
    java -jar build\libs\sidecar.jar search "rust"
    ```
-5. Copy `extractor-sidecar\build\libs\sidecar.jar` next to `newpipe-win.exe` (overwriting the old `sidecar.jar`).
+5. Copy `extractor-sidecar\build\libs\sidecar.jar` next to `rustpipe.exe` (overwriting the old `sidecar.jar`).
 
 No Rust code changes or recompilation are needed!

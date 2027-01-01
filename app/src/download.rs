@@ -21,7 +21,7 @@ pub fn sanitize_filename(name: &str) -> String {
 
 pub fn downloads_dir() -> PathBuf {
     if let Ok(profile) = std::env::var("USERPROFILE") {
-        let dl = PathBuf::from(profile).join("Downloads").join("NewPipe");
+        let dl = PathBuf::from(profile).join("Downloads").join("RustPipe");
         if fs::create_dir_all(&dl).is_ok() {
             return dl;
         }

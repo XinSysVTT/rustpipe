@@ -249,7 +249,7 @@ impl NewPipeApp {
             db,
             sidecar: NewPipeSidecar::locate(),
             thumbs: ThumbnailCache::new(),
-            status: "Ready — click any video to open its NewPipe page".into(),
+            status: "Ready — click any video to open its details".into(),
             busy: false,
             progress: None,
             quality: QualityPref::Best,
@@ -1801,7 +1801,7 @@ impl NewPipeApp {
                     });
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("Double-click video for fullscreen • Downloads save to Downloads\\NewPipe")
+                        egui::RichText::new("Double-click video for fullscreen • Downloads save to Downloads\\RustPipe")
                             .color(NP_TEXT_MUTED)
                             .size(11.0),
                     );
@@ -1974,7 +1974,7 @@ impl eframe::App for NewPipeApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("NewPipe")
+                        egui::RichText::new("RustPipe")
                             .color(egui::Color32::WHITE)
                             .strong()
                             .size(20.0),
@@ -2173,7 +2173,7 @@ impl eframe::App for NewPipeApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(format!(
-                                "NewPipe Win {} is available!",
+                                "RustPipe {} is available!",
                                 upd.version
                             ))
                             .color(egui::Color32::from_rgb(0xFF, 0xD2, 0x6A))
@@ -3060,7 +3060,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "NewPipe",
+        "RustPipe",
         options,
         Box::new(|cc| {
             apply_newpipe_theme(&cc.egui_ctx);
