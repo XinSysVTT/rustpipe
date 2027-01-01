@@ -211,6 +211,10 @@ enum BgResult {
     SponsorSkipped {
         category: String,
     },
+    DurationResolved {
+        url: String,
+        duration: i64,
+    },
     UpdateAvailable(UpdateInfo),
     ManualUpdateCheck(Option<UpdateInfo>),
     UpdateInstallProgress {
@@ -246,6 +250,8 @@ struct NewPipeApp {
     eof_handled_gen: Option<u64>,
     watched_urls: HashSet<String>,
     progress_map: HashMap<String, (i64, i64)>,
+    dur_req_tx: Sender<String>,
+    dur_requested: HashSet<String>,
 
     // Embedded in-window mpv host, process, pop-out processes, and IPC poller stop flag
     embed_host: Option<EmbeddedHost>,
@@ -302,12 +308,45 @@ struct NewPipeApp {
 }
 
 impl NewPipeApp {
-    fn new() -> Self {
+    fn new(egui_ctx: egui::Context) -> Self {
         let db_file = paths::db_path();
         let db = Database::open(&db_file.to_string_lossy())
             .expect("Failed to open SQLite database");
         let settings = AppSettings::load();
         let (tx, rx) = channel();
+        let (dur_req_tx, dur_req_rx) = channel::<String>();
+        let dur_rx_shared = Arc::new(Mutex::new(dur_req_rx));
+        let dur_agent = Arc::new(
+            ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(5))
+                .timeout(Duration::from_secs(8))
+                .build(),
+        );
+        for _ in 0..2 {
+            let rx_w = dur_rx_shared.clone();
+            let ag_w = dur_agent.clone();
+            let tx_w = tx.clone();
+            let ctx_w = egui_ctx.clone();
+            thread::spawn(move || loop {
+                let url = {
+                    let guard = match rx_w.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    match guard.recv() {
+                        Ok(u) => u,
+                        Err(_) => break,
+                    }
+                };
+                if let Some(vid) = thumbnails::extract_video_id(&url) {
+                    if let Some(dur) = fetch_video_duration_secs(&ag_w, &vid) {
+                        let _ = tx_w.send(BgResult::DurationResolved { url, duration: dur });
+                        ctx_w.request_repaint();
+                    }
+                }
+                thread::sleep(Duration::from_millis(120));
+            });
+        }
         let mut app = Self {
             tab: Tab::Feed,
             view_mode: if settings.default_view_list {
@@ -337,6 +376,8 @@ impl NewPipeApp {
             eof_handled_gen: None,
             watched_urls: HashSet::new(),
             progress_map: HashMap::new(),
+            dur_req_tx,
+            dur_requested: HashSet::new(),
             embed_host: None,
             active_mpv: None,
             popout_mpvs: Vec::new(),
@@ -745,6 +786,14 @@ impl NewPipeApp {
                     }
                     match result {
                         Ok(stream) => {
+                            if let Some(dur) = stream.duration.filter(|&d| d > 0) {
+                                let _ = self.db.set_feed_duration(&url, dur);
+                                for item in &mut self.feed_items {
+                                    if item.url == url {
+                                        item.duration = dur;
+                                    }
+                                }
+                            }
                             let langs = collect_audio_languages(&stream);
                             let default_lang = langs
                                 .iter()
@@ -952,6 +1001,16 @@ impl NewPipeApp {
                 BgResult::SponsorSkipped { category } => {
                     self.status = format!("SponsorBlock skipped {category} segment");
                 }
+                BgResult::DurationResolved { url, duration } => {
+                    if duration > 0 {
+                        let _ = self.db.set_feed_duration(&url, duration);
+                        for item in &mut self.feed_items {
+                            if item.url == url {
+                                item.duration = duration;
+                            }
+                        }
+                    }
+                }
                 BgResult::UpdateAvailable(info) => {
                     self.available_update = Some(info);
                 }
@@ -1125,6 +1184,10 @@ impl NewPipeApp {
         self.status = format!("Starting download for \"{title}\"...");
         let tx = self.tx.clone();
         thread::spawn(move || {
+            let probe_agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(5))
+                .timeout_read(Duration::from_secs(8))
+                .build();
             let picked: Result<String, String> = if audio_only {
                 pick_stream_urls(stream, QualityPref::AudioOnly, audio_lang.as_deref())
                     .map(|(url, _)| url)
@@ -1133,7 +1196,12 @@ impl NewPipeApp {
                     .video_streams
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|v| v.is_video_only == Some(false))
+                    .filter(|v| {
+                        let lower = v.url.to_ascii_lowercase();
+                        v.is_video_only == Some(false)
+                            && !lower.contains(".m3u8")
+                            && !lower.contains("manifest/hls")
+                    })
                     .collect();
                 muxed.sort_by_key(|v| {
                     let is_mp4 = v.url.contains("mime=video%2Fmp4");
@@ -1145,7 +1213,7 @@ impl NewPipeApp {
                 muxed
                     .iter()
                     .take(8)
-                    .find(|v| url_is_playable(&v.url))
+                    .find(|v| url_is_playable(&probe_agent, &v.url))
                     .or_else(|| muxed.first())
                     .map(|v| v.url.clone())
                     .ok_or_else(|| {
@@ -1387,16 +1455,42 @@ fn parse_res_height(res: Option<&str>) -> u32 {
     .unwrap_or(0)
 }
 
-fn url_is_playable(url: &str) -> bool {
-    let probe = if url.contains('?') {
-        format!("{url}&range=0-1023")
-    } else {
-        url.to_string()
-    };
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(5))
-        .build();
-    match agent.get(&probe).call() {
+fn fetch_video_duration_secs(agent: &ureq::Agent, video_id: &str) -> Option<i64> {
+    let body = serde_json::json!({
+        "videoId": video_id,
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250101.00.00"
+            }
+        }
+    });
+    let resp = agent
+        .post("https://www.youtube.com/youtubei/v1/player")
+        .set("Content-Type", "application/json")
+        .set(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
+        )
+        .send_string(&body.to_string())
+        .ok()?;
+    use std::io::Read;
+    let mut raw = String::new();
+    resp.into_reader()
+        .take(512 * 1024)
+        .read_to_string(&mut raw)
+        .ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let raw = val.get("videoDetails")?.get("lengthSeconds")?;
+    let secs = raw
+        .as_i64()
+        .or_else(|| raw.as_str().and_then(|s| s.parse::<i64>().ok()))?;
+    (secs > 0).then_some(secs)
+}
+
+fn url_is_playable(agent: &ureq::Agent, url: &str) -> bool {
+    // Use Range header instead of mutating signed googlevideo query parameters
+    match agent.get(url).set("Range", "bytes=0-1023").call() {
         Ok(resp) if resp.status() < 400 => {
             use std::io::Read;
             let mut b = [0u8; 1];
@@ -1449,14 +1543,19 @@ fn select_stream_urls_with_probe(
     };
 
     sort_audio(&mut matching_audios);
-    // Probe ALL matching audio candidates (not capped at 5), then fall back to all audio tracks
+    let probed_urls: HashSet<String> = matching_audios.iter().map(|a| a.url.clone()).collect();
+    // Probe ALL matching audio candidates (not capped at 5), then fall back to remaining audio tracks
     let mut best_playable_audio = matching_audios
         .iter()
         .find(|a| probe(&a.url))
         .map(|a| a.url.clone());
 
     if best_playable_audio.is_none() && matching_audios.len() != audios.len() {
-        let mut fallback_audios = audios.clone();
+        let mut fallback_audios: Vec<extractor::AudioOption> = audios
+            .iter()
+            .filter(|a| !probed_urls.contains(&a.url))
+            .cloned()
+            .collect();
         sort_audio(&mut fallback_audios);
         best_playable_audio = fallback_audios
             .iter()
@@ -1467,6 +1566,7 @@ fn select_stream_urls_with_probe(
     if pref == QualityPref::AudioOnly {
         return best_playable_audio
             .or_else(|| matching_audios.first().map(|a| a.url.clone()))
+            .or_else(|| audios.first().map(|a| a.url.clone()))
             .map(|a| (a, None))
             .ok_or_else(|| "No playable audio stream available.".into());
     }
@@ -1504,13 +1604,12 @@ fn select_stream_urls_with_probe(
         videos.iter().collect()
     };
 
-    // Never play a video-only stream silently if no separate audio track passed probe:
-    // prefer muxed (progressive) streams whenever `best_playable_audio` is None.
     let muxed_videos: Vec<&extractor::StreamOption> = videos
         .iter()
         .filter(|v| v.is_video_only == Some(false))
         .collect();
 
+    // Prefer muxed streams if no separate audio passed probe
     let candidates: Vec<&extractor::StreamOption> =
         if best_playable_audio.is_none() && !muxed_videos.is_empty() {
             muxed_videos.clone()
@@ -1529,11 +1628,21 @@ fn select_stream_urls_with_probe(
     if chosen.is_video_only.unwrap_or(false) && best_playable_audio.is_none() {
         if let Some(muxed) = muxed_videos
             .iter()
+            .take(8)
             .copied()
             .find(|v| probe(&v.url))
             .or_else(|| muxed_videos.first().copied())
         {
             return Ok((muxed.url.clone(), None));
+        }
+        // On DASH-only videos (no muxed streams), fall back to the best audio track instead of
+        // hard-failing on a transient probe false negative (e.g. CDN quirk / TLS blip / rate limit).
+        if let Some(unprobed_audio) = matching_audios
+            .first()
+            .or_else(|| audios.first())
+            .map(|a| a.url.clone())
+        {
+            return Ok((chosen.url.clone(), Some(unprobed_audio)));
         }
         return Err("No playable audio track found for this video.".into());
     }
@@ -1552,7 +1661,13 @@ fn pick_stream_urls(
     pref: QualityPref,
     preferred_audio_lang: Option<&str>,
 ) -> Result<(String, Option<String>), String> {
-    select_stream_urls_with_probe(stream, pref, preferred_audio_lang, url_is_playable)
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(8))
+        .build();
+    select_stream_urls_with_probe(stream, pref, preferred_audio_lang, |u| {
+        url_is_playable(&agent, u)
+    })
 }
 
 fn fmt_duration(secs: Option<i64>) -> String {
@@ -1581,6 +1696,122 @@ fn fmt_count(n: i64) -> String {
         format!("{:.1}K", n as f64 / 1_000.0)
     } else {
         n.to_string()
+    }
+}
+
+#[cfg(windows)]
+fn fmt_local_datetime(epoch_secs: i64) -> String {
+    if epoch_secs <= 0 {
+        return String::new();
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SystemTime {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+    extern "system" {
+        fn FileTimeToSystemTime(
+            lp_file_time: *const FileTime,
+            lp_system_time: *mut SystemTime,
+        ) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(
+            lp_time_zone_information: *const std::ffi::c_void,
+            lp_universal_time: *const SystemTime,
+            lp_local_time: *mut SystemTime,
+        ) -> i32;
+        fn GetLocalTime(lp_system_time: *mut SystemTime);
+    }
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let ticks = (epoch_secs.saturating_add(11_644_473_600)).saturating_mul(10_000_000) as u64;
+    let utc = FileTime {
+        dw_low_date_time: (ticks & 0xFFFF_FFFF) as u32,
+        dw_high_date_time: (ticks >> 32) as u32,
+    };
+    let mut utc_st = SystemTime {
+        w_year: 0,
+        w_month: 0,
+        w_day_of_week: 0,
+        w_day: 0,
+        w_hour: 0,
+        w_minute: 0,
+        w_second: 0,
+        w_milliseconds: 0,
+    };
+    let mut st = utc_st;
+    let mut now_st = utc_st;
+    unsafe {
+        if FileTimeToSystemTime(&utc, &mut utc_st) == 0 {
+            return String::new();
+        }
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut st) == 0 {
+            return String::new();
+        }
+        GetLocalTime(&mut now_st);
+    }
+    let mon = MONTHS
+        .get(st.w_month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("?");
+    if st.w_year == now_st.w_year {
+        format!("{mon} {}, {:02}:{:02}", st.w_day, st.w_hour, st.w_minute)
+    } else {
+        format!(
+            "{mon} {}, {} {:02}:{:02}",
+            st.w_day, st.w_year, st.w_hour, st.w_minute
+        )
+    }
+}
+
+#[cfg(not(windows))]
+fn fmt_local_datetime(epoch_secs: i64) -> String {
+    if epoch_secs <= 0 {
+        return String::new();
+    }
+    let days = epoch_secs.div_euclid(86400);
+    let secs_of_day = epoch_secs.rem_euclid(86400);
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    // Civil date from Unix days (Howard Hinnant)
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mon = MONTHS.get((m - 1) as usize).copied().unwrap_or("?");
+    format!("{mon} {d}, {year} {hour:02}:{min:02} UTC")
+}
+
+fn fmt_published_display(epoch_secs: i64) -> String {
+    let dt = fmt_local_datetime(epoch_secs);
+    let rel = fmt_relative_time(epoch_secs);
+    match (dt.is_empty(), rel.is_empty()) {
+        (false, false) => format!("{dt} • {rel}"),
+        (false, true) => dt,
+        (true, false) => rel,
+        (true, true) => String::new(),
     }
 }
 
@@ -1875,32 +2106,32 @@ fn render_grid_card(
                     },
                 );
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if !channel.is_empty() {
-                        let ch_resp = ui
-                            .add(
-                                egui::Label::new(
-                                    egui::RichText::new(truncate_chars(channel, 24))
-                                        .color(egui::Color32::from_rgb(0xCC, 0xCC, 0xCC))
-                                        .size(12.0),
-                                )
-                                .sense(egui::Sense::click()),
+                if !channel.is_empty() {
+                    let ch_resp = ui
+                        .add(
+                            egui::Label::new(
+                                egui::RichText::new(truncate_chars(channel, 30))
+                                    .color(egui::Color32::from_rgb(0xCC, 0xCC, 0xCC))
+                                    .size(12.0),
                             )
-                            .on_hover_text("Open channel page")
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if ch_resp.clicked() {
-                            click = CardClick::OpenChannel;
-                        }
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text("Open channel page")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if ch_resp.clicked() {
+                        click = CardClick::OpenChannel;
                     }
-                    if !meta.is_empty() {
-                        let sep = if channel.is_empty() { "" } else { "• " };
-                        ui.label(
-                            egui::RichText::new(format!("{sep}{meta}"))
+                }
+                if !meta.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(meta)
                                 .color(NP_TEXT_MUTED)
-                                .size(11.5),
-                        );
-                    }
-                });
+                                .size(11.0),
+                        )
+                        .wrap(),
+                    );
+                }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     extra_actions(ui);
@@ -2151,12 +2382,11 @@ impl NewPipeApp {
                         if v.view_count > 0 {
                             parts.push(format!("{} views", fmt_count(v.view_count)));
                         }
-                        let date = v
-                            .upload_date_text
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| fmt_relative_time(v.published_at));
+                        let date = if v.published_at > 0 {
+                            fmt_published_display(v.published_at)
+                        } else {
+                            v.upload_date_text.clone().unwrap_or_default()
+                        };
                         if !date.is_empty() {
                             parts.push(date);
                         }
@@ -3782,8 +4012,20 @@ impl eframe::App for NewPipeApp {
                                     for chunk in self.feed_items.chunks(cols) {
                                         ui.horizontal_top(|ui| {
                                             for item in chunk {
+                                                if item.duration == 0
+                                                    && self.dur_requested.insert(item.url.clone())
+                                                {
+                                                    let _ = self.dur_req_tx.send(item.url.clone());
+                                                }
                                                 let tex = self.thumbs.get_or_request(&item.url);
-                                                let rel = fmt_relative_time(item.published_at);
+                                                let rel = fmt_published_display(item.published_at);
+                                                let dur_badge = if item.duration > 0 {
+                                                    fmt_duration(Some(item.duration))
+                                                } else if item.is_short {
+                                                    "SHORT".to_string()
+                                                } else {
+                                                    String::new()
+                                                };
                                                 let frac = progress_fraction(
                                                     item.watched,
                                                     item.progress_seconds,
@@ -3796,7 +4038,7 @@ impl eframe::App for NewPipeApp {
                                                     &item.title,
                                                     &item.uploader,
                                                     &rel,
-                                                    "",
+                                                    &dur_badge,
                                                     frac,
                                                     |ui| {
                                                         if ui
@@ -3873,8 +4115,20 @@ impl eframe::App for NewPipeApp {
                                 }
                                 ViewMode::List => {
                                     for item in &self.feed_items {
+                                        if item.duration == 0
+                                            && self.dur_requested.insert(item.url.clone())
+                                        {
+                                            let _ = self.dur_req_tx.send(item.url.clone());
+                                        }
                                         let tex = self.thumbs.get_or_request(&item.url);
-                                        let rel = fmt_relative_time(item.published_at);
+                                        let rel = fmt_published_display(item.published_at);
+                                        let dur_badge = if item.duration > 0 {
+                                            fmt_duration(Some(item.duration))
+                                        } else if item.is_short {
+                                            "SHORT".to_string()
+                                        } else {
+                                            String::new()
+                                        };
                                         let frac = progress_fraction(
                                             item.watched,
                                             item.progress_seconds,
@@ -3886,7 +4140,7 @@ impl eframe::App for NewPipeApp {
                                             &item.title,
                                             &item.uploader,
                                             &rel,
-                                            "",
+                                            &dur_badge,
                                             frac,
                                             |ui| {
                                                 if ui.small_button("▶ Quick Play").clicked() {
@@ -4694,7 +4948,7 @@ impl eframe::App for NewPipeApp {
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             for item in &self.history_items {
                                 let tex = self.thumbs.get_or_request(&item.stream_url);
-                                let rel = fmt_relative_time(item.watched_at);
+                                let rel = fmt_published_display(item.watched_at);
                                 let meta = if rel.is_empty() {
                                     String::new()
                                 } else {
@@ -5081,7 +5335,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             apply_newpipe_theme(&cc.egui_ctx);
-            Ok(Box::new(NewPipeApp::new()))
+            Ok(Box::new(NewPipeApp::new(cc.egui_ctx.clone())))
         }),
     )
 }
@@ -5197,5 +5451,44 @@ mod tests {
                 .unwrap();
         assert_eq!(v, "https://example.com/muxed720?mime=video%2Fmp4");
         assert!(a.is_none());
+    }
+
+    #[test]
+    fn dash_only_video_falls_back_to_audio_when_probe_fails() {
+        let s = mk_stream(
+            vec![extractor::StreamOption {
+                url: "https://example.com/vo1080?mime=video%2Fmp4".into(),
+                resolution: Some("1080p".into()),
+                is_video_only: Some(true),
+            }],
+            vec![extractor::AudioOption {
+                url: "https://example.com/a140?mime=audio%2Fmp4".into(),
+                bitrate: Some(128),
+                track_name: None,
+                locale: None,
+                track_type: Some("ORIGINAL".into()),
+            }],
+        );
+        let (v, a) = select_stream_urls_with_probe(s, QualityPref::Best, None, |_| false).unwrap();
+        assert_eq!(v, "https://example.com/vo1080?mime=video%2Fmp4");
+        assert_eq!(a.as_deref(), Some("https://example.com/a140?mime=audio%2Fmp4"));
+
+        let no_audio = mk_stream(
+            vec![extractor::StreamOption {
+                url: "https://example.com/vo1080?mime=video%2Fmp4".into(),
+                resolution: Some("1080p".into()),
+                is_video_only: Some(true),
+            }],
+            vec![],
+        );
+        assert!(select_stream_urls_with_probe(no_audio, QualityPref::Best, None, |_| false).is_err());
+    }
+
+    #[test]
+    fn fmt_published_display_includes_date_and_time() {
+        let dt = fmt_local_datetime(1798821000);
+        assert!(dt.contains(':'), "expected HH:MM in {dt}");
+        let disp = fmt_published_display(1798821000);
+        assert!(disp.contains(" • "), "expected combined date/time and relative age in {disp}");
     }
 }

@@ -140,24 +140,37 @@ public class Main {
 
                     List<Map<String, Object>> videoStreams = new ArrayList<>();
                     for (VideoStream vs : info.getVideoOnlyStreams()) {
+                        String u = vs.getContent();
+                        if (u == null || u.isBlank() || !vs.isUrl()) continue;
                         Map<String, Object> m = new HashMap<>();
-                        m.put("url", vs.getContent());
+                        m.put("url", u);
                         m.put("resolution", vs.getResolution() != null ? vs.getResolution() : "unknown");
                         m.put("isVideoOnly", true);
                         videoStreams.add(m);
                     }
                     for (VideoStream vs : info.getVideoStreams()) {
+                        String u = vs.getContent();
+                        if (u == null || u.isBlank() || !vs.isUrl()) continue;
                         Map<String, Object> m = new HashMap<>();
-                        m.put("url", vs.getContent());
+                        m.put("url", u);
                         m.put("resolution", vs.getResolution() != null ? vs.getResolution() : "unknown");
+                        m.put("isVideoOnly", false);
+                        videoStreams.add(m);
+                    }
+                    if (videoStreams.isEmpty() && info.getHlsUrl() != null && !info.getHlsUrl().isBlank()) {
+                        Map<String, Object> m = new HashMap<>();
+                        m.put("url", info.getHlsUrl());
+                        m.put("resolution", "auto");
                         m.put("isVideoOnly", false);
                         videoStreams.add(m);
                     }
 
                     List<Map<String, Object>> audioStreams = new ArrayList<>();
                     for (AudioStream as : info.getAudioStreams()) {
+                        String u = as.getContent();
+                        if (u == null || u.isBlank() || !as.isUrl()) continue;
                         Map<String, Object> m = new HashMap<>();
-                        m.put("url", as.getContent());
+                        m.put("url", u);
                         m.put("bitrate", as.getAverageBitrate());
                         m.put("trackName", as.getAudioTrackName() != null ? as.getAudioTrackName() : "");
                         m.put("locale", as.getAudioLocale() != null ? as.getAudioLocale().toLanguageTag() : "");

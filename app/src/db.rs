@@ -302,6 +302,16 @@ impl Database {
         Ok(())
     }
 
+    pub fn set_feed_duration(&self, url: &str, duration_secs: i64) -> Result<()> {
+        if duration_secs > 0 {
+            self.conn.execute(
+                "UPDATE feed_items SET duration = ?1 WHERE url = ?2",
+                params![duration_secs, url],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn save_progress(&self, url: &str, progress_secs: i64, duration_secs: i64) -> Result<()> {
         self.conn.execute(
             "INSERT INTO playback_progress (url, progress_seconds, duration_seconds)
@@ -310,7 +320,9 @@ impl Database {
             params![url, progress_secs, duration_secs],
         )?;
         self.conn.execute(
-            "UPDATE feed_items SET progress_seconds = ?1, duration = ?2 WHERE url = ?3",
+            "UPDATE feed_items SET progress_seconds = ?1,
+                duration = CASE WHEN ?2 > 0 THEN ?2 ELSE duration END
+             WHERE url = ?3",
             params![progress_secs, duration_secs, url],
         )?;
         Ok(())
