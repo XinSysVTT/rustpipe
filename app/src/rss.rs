@@ -6,7 +6,7 @@ pub fn extract_channel_id(url: &str) -> Option<&str> {
     let marker = "/channel/";
     let idx = url.find(marker)?;
     let rest = &url[idx + marker.len()..];
-    let id = rest.split(&['/', '?', '&'][..]).next()?;
+    let id = rest.split(&['/', '?', '&', '#'][..]).next()?;
     if id.starts_with("UC") && id.len() >= 20 {
         Some(id)
     } else {
@@ -62,6 +62,7 @@ pub fn fetch_channel_rss(
         let uploader = unescape_xml(&tag_text(entry, "name"));
         let published_str = tag_text(entry, "published");
         let published_at = parse_iso8601_utc(&published_str).unwrap_or(0);
+        let is_short = entry_is_short(entry);
 
         items.push(FeedItem {
             url: format!("https://www.youtube.com/watch?v={video_id}"),
@@ -72,30 +73,45 @@ pub fn fetch_channel_rss(
             progress_seconds: 0,
             duration: 0,
             published_at,
+            is_short,
         });
     }
     Ok(items)
 }
 
+fn entry_is_short(entry: &str) -> bool {
+    entry.contains("/shorts/")
+}
+
 fn tag_text(xml: &str, tag: &str) -> String {
-    let open = format!("<{tag}>");
+    let open_prefix = format!("<{tag}");
     let close = format!("</{tag}>");
-    if let Some(start) = xml.find(&open) {
-        let after = &xml[start + open.len()..];
-        if let Some(end) = after.find(&close) {
-            return after[..end].trim().to_string();
+    if let Some(start) = xml.find(&open_prefix) {
+        let after_prefix = &xml[start + open_prefix.len()..];
+        let next_ch = after_prefix.as_bytes().first().copied();
+        if matches!(next_ch, Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')) {
+            if let Some(gt) = after_prefix.find('>') {
+                let inner = &after_prefix[gt + 1..];
+                if let Some(end) = inner.find(&close) {
+                    return inner[..end].trim().to_string();
+                }
+            }
         }
     }
     String::new()
 }
 
 fn unescape_xml(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    // Decode named/numeric entities BEFORE &amp; so "&amp;lt;" stays "&lt;" (no double-unescape)
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
+        .replace("&#34;", "\"")
         .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#X27;", "'")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// Parses YouTube RSS ISO-8601 timestamps like "2026-12-28T15:04:05+00:00" or "...Z" into Unix seconds.
@@ -144,5 +160,15 @@ mod tests {
         assert_eq!(parse_iso8601_utc("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_iso8601_utc("2026-12-28T15:04:05+00:00"), Some(1798470245));
         assert_eq!(parse_iso8601_utc("invalid"), None);
+    }
+
+    #[test]
+    fn detects_shorts_link_in_rss_entry() {
+        let short_entry = r#"<link rel="alternate" href="https://www.youtube.com/shorts/abcdefghijk"/>"#;
+        let video_entry = r#"<link rel="alternate" href="https://www.youtube.com/watch?v=abcdefghijk"/>"#;
+        assert!(entry_is_short(short_entry));
+        assert!(!entry_is_short(video_entry));
+        assert_eq!(unescape_xml("&amp;lt;tag&amp;gt;"), "&lt;tag&gt;");
+        assert_eq!(tag_text(r#"<title type="text">Hello</title>"#, "title"), "Hello");
     }
 }

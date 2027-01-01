@@ -7,24 +7,28 @@ use std::thread;
 use std::time::Duration;
 
 pub fn extract_video_id(url: &str) -> Option<String> {
-    if let Some(pos) = url.find("v=") {
-        let rest = &url[pos + 2..];
-        let id: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        if id.len() == 11 {
-            return Some(id);
+    for marker in ["?v=", "&v="] {
+        if let Some(pos) = url.find(marker) {
+            let rest = &url[pos + marker.len()..];
+            let id: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if id.len() == 11 {
+                return Some(id);
+            }
         }
     }
-    if let Some(pos) = url.find("youtu.be/") {
-        let rest = &url[pos + 9..];
-        let id: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        if id.len() == 11 {
-            return Some(id);
+    for marker in ["youtu.be/", "/shorts/", "/live/", "/embed/"] {
+        if let Some(pos) = url.find(marker) {
+            let rest = &url[pos + marker.len()..];
+            let id: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if id.len() == 11 {
+                return Some(id);
+            }
         }
     }
     None
@@ -79,26 +83,33 @@ impl ThumbnailCache {
                 };
 
                 let file_path = dir.join(format!("{video_id}.jpg"));
-                let bytes = if let Ok(b) = fs::read(&file_path) {
-                    Some(b)
+                let (bytes, from_network) = if let Ok(b) = fs::read(&file_path) {
+                    (Some(b), false)
                 } else {
                     let url = format!("https://i.ytimg.com/vi/{video_id}/mqdefault.jpg");
-                    match ag.get(&url).call() {
+                    let fetched = match ag.get(&url).call() {
                         Ok(resp) => {
+                            use std::io::Read;
                             let mut buf = Vec::new();
-                            if resp.into_reader().read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-                                let _ = fs::write(&file_path, &buf);
+                            if resp.into_reader().take(2 * 1024 * 1024).read_to_end(&mut buf).is_ok()
+                                && !buf.is_empty()
+                            {
                                 Some(buf)
                             } else {
                                 None
                             }
                         }
                         Err(_) => None,
-                    }
+                    };
+                    (fetched, true)
                 };
 
                 if let Some(data) = bytes {
                     if let Ok(img) = image::load_from_memory(&data) {
+                        // Only persist validated images to disk cache so error pages never poison cache
+                        if from_network {
+                            let _ = fs::write(&file_path, &data);
+                        }
                         let rgba = img.to_rgba8();
                         let size = [rgba.width() as usize, rgba.height() as usize];
                         let pixels = rgba.into_raw();
@@ -108,6 +119,8 @@ impl ThumbnailCache {
                             pixels,
                         });
                         continue;
+                    } else if !from_network {
+                        let _ = fs::remove_file(&file_path);
                     }
                 }
                 let _ = tx.send(ThumbOutcome::Failed(video_id));

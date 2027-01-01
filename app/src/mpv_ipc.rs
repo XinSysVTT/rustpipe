@@ -3,7 +3,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::Mutex;
 use std::time::Duration;
 
-const PIPE_PATH: &str = r"\\.\pipe\rustpipe-mpv";
+pub fn embedded_pipe_path() -> String {
+    format!(r"\\.\pipe\rustpipe-mpv-{}", std::process::id())
+}
 
 static IPC_LOCK: Mutex<()> = Mutex::new(());
 
@@ -19,8 +21,9 @@ pub struct PlaybackState {
 }
 
 fn open_pipe_with_retry() -> Option<File> {
+    let pipe_path = embedded_pipe_path();
     for _ in 0..5 {
-        match OpenOptions::new().read(true).write(true).open(PIPE_PATH) {
+        match OpenOptions::new().read(true).write(true).open(&pipe_path) {
             Ok(f) => return Some(f),
             Err(_) => std::thread::sleep(Duration::from_millis(35)),
         }
@@ -66,6 +69,7 @@ pub fn get_playback_state() -> Option<PlaybackState> {
     let mut volume: Option<f32> = None;
     let mut muted: Option<bool> = None;
 
+    let mut replied_mask: u8 = 0;
     let mut line = String::new();
     for _ in 0..44 {
         line.clear();
@@ -74,25 +78,42 @@ pub fn get_playback_state() -> Option<PlaybackState> {
         }
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
             match v.get("request_id").and_then(|r| r.as_i64()) {
-                Some(1) => pos = v.get("data").and_then(|d| d.as_f64()),
-                Some(2) => dur = v.get("data").and_then(|d| d.as_f64()),
-                Some(3) => paused = v.get("data").and_then(|d| d.as_bool()),
-                Some(4) => buffering = v.get("data").and_then(|d| d.as_bool()),
-                Some(5) => buf_pct = v.get("data").and_then(|d| d.as_i64()),
-                Some(6) => eof = v.get("data").and_then(|d| d.as_bool()),
-                Some(7) => volume = v.get("data").and_then(|d| d.as_f64()).map(|f| f as f32),
-                Some(8) => muted = v.get("data").and_then(|d| d.as_bool()),
+                Some(1) => {
+                    replied_mask |= 1 << 0;
+                    pos = v.get("data").and_then(|d| d.as_f64());
+                }
+                Some(2) => {
+                    replied_mask |= 1 << 1;
+                    dur = v.get("data").and_then(|d| d.as_f64());
+                }
+                Some(3) => {
+                    replied_mask |= 1 << 2;
+                    paused = v.get("data").and_then(|d| d.as_bool());
+                }
+                Some(4) => {
+                    replied_mask |= 1 << 3;
+                    buffering = v.get("data").and_then(|d| d.as_bool());
+                }
+                Some(5) => {
+                    replied_mask |= 1 << 4;
+                    buf_pct = v.get("data").and_then(|d| d.as_i64());
+                }
+                Some(6) => {
+                    replied_mask |= 1 << 5;
+                    eof = v.get("data").and_then(|d| d.as_bool());
+                }
+                Some(7) => {
+                    replied_mask |= 1 << 6;
+                    volume = v.get("data").and_then(|d| d.as_f64()).map(|f| f as f32);
+                }
+                Some(8) => {
+                    replied_mask |= 1 << 7;
+                    muted = v.get("data").and_then(|d| d.as_bool());
+                }
                 _ => {}
             }
-            if pos.is_some()
-                && dur.is_some()
-                && paused.is_some()
-                && buffering.is_some()
-                && buf_pct.is_some()
-                && eof.is_some()
-                && volume.is_some()
-                && muted.is_some()
-            {
+            // Exit immediately once all 8 request_ids replied (even on null/property-unavailable)
+            if replied_mask == 0xFF {
                 break;
             }
         }

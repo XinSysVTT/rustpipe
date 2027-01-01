@@ -24,7 +24,7 @@ use extractor::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use settings::AppSettings;
 use sponsorblock::SponsorSegment;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -138,8 +138,17 @@ struct VideoDetailState {
     resume_seconds: i64,
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum ChannelTab {
+    Videos,
+    Shorts,
+    All,
+}
+
 struct ChannelPageState {
     info: ChannelResponse,
+    tab: ChannelTab,
+    hide_watched: bool,
 }
 
 enum BgResult {
@@ -188,6 +197,7 @@ enum BgResult {
     },
     DownloadDone(Result<String, String>),
     PlaybackProgress {
+        gen: u64,
         url: String,
         pos: i64,
         duration: i64,
@@ -230,10 +240,17 @@ struct NewPipeApp {
     autoplay_next: bool,
     nav_gen: u64,
     play_gen: u64,
+    nav_in_flight: Option<u64>,
+    play_in_flight: Option<u64>,
+    last_feed_refresh: Option<Instant>,
+    eof_handled_gen: Option<u64>,
+    watched_urls: HashSet<String>,
+    progress_map: HashMap<String, (i64, i64)>,
 
-    // Embedded in-window mpv host, process, and IPC poller stop flag
+    // Embedded in-window mpv host, process, pop-out processes, and IPC poller stop flag
     embed_host: Option<EmbeddedHost>,
     active_mpv: Option<Child>,
+    popout_mpvs: Vec<Child>,
     embedded_playing: bool,
     ipc_stop: Option<Arc<AtomicBool>>,
     player_pos: f64,
@@ -314,8 +331,15 @@ impl NewPipeApp {
             autoplay_next: false,
             nav_gen: 0,
             play_gen: 0,
+            nav_in_flight: None,
+            play_in_flight: None,
+            last_feed_refresh: None,
+            eof_handled_gen: None,
+            watched_urls: HashSet::new(),
+            progress_map: HashMap::new(),
             embed_host: None,
             active_mpv: None,
+            popout_mpvs: Vec::new(),
             embedded_playing: false,
             ipc_stop: None,
             player_pos: 0.0,
@@ -401,6 +425,12 @@ impl NewPipeApp {
 
     fn stop_embedded_player(&mut self) {
         self.play_gen = self.play_gen.wrapping_add(1);
+        if self.play_in_flight.take().is_some()
+            && self.nav_in_flight.is_none()
+            && self.progress.is_none()
+        {
+            self.busy = false;
+        }
         if let Some(flag) = self.ipc_stop.take() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -417,6 +447,14 @@ impl NewPipeApp {
         self.video_fullscreen = false;
         if let Some(host) = &mut self.embed_host {
             host.hide();
+        }
+    }
+
+    fn stop_all_players(&mut self) {
+        self.stop_embedded_player();
+        for mut child in self.popout_mpvs.drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 
@@ -454,18 +492,29 @@ impl NewPipeApp {
     fn reload_all(&mut self) {
         self.subscriptions = self.db.list_subscriptions().unwrap_or_default();
         self.groups = self.db.list_groups().unwrap_or_default();
+        if let Some(sel) = &self.selected_group {
+            if !self.groups.iter().any(|g| g == sel) {
+                self.selected_group = None;
+            }
+        }
         self.feed_items = self
             .db
-            .list_feed(self.hide_watched, self.selected_group.as_deref())
+            .list_feed(
+                self.hide_watched,
+                self.settings.hide_shorts,
+                self.selected_group.as_deref(),
+            )
             .unwrap_or_default();
         self.playlists = self.db.list_playlists().unwrap_or_default();
         if let Some(pid) = self.selected_playlist {
             self.playlist_items = self.db.list_playlist_items(pid).unwrap_or_default();
         }
         self.history_items = self.db.list_history().unwrap_or_default();
+        self.watched_urls = self.db.list_watched_urls().unwrap_or_default();
+        self.progress_map = self.db.list_progress_map().unwrap_or_default();
     }
 
-    fn start_ipc_poller(&mut self, url: String) {
+    fn start_ipc_poller(&mut self, url: String, gen: u64) {
         if let Some(flag) = self.ipc_stop.take() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -483,13 +532,17 @@ impl NewPipeApp {
                 Vec::new()
             };
 
-            let mut last_skip_end = -1.0_f64;
+            let mut skipped_indices: HashSet<usize> = HashSet::new();
             // Give mpv a moment to bind its named pipe
             thread::sleep(Duration::from_millis(1200));
 
             while !stop.load(Ordering::Relaxed) {
                 if let Some(st) = mpv_ipc::get_playback_state() {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let _ = tx.send(BgResult::PlaybackProgress {
+                        gen,
                         url: url.clone(),
                         pos: st.pos.round() as i64,
                         duration: st.duration.round() as i64,
@@ -501,17 +554,25 @@ impl NewPipeApp {
                         muted: st.muted,
                     });
 
-                    if sb_enabled {
-                        for seg in &segments {
-                            if st.pos >= seg.start
+                    if sb_enabled && !stop.load(Ordering::Relaxed) {
+                        for (idx, seg) in segments.iter().enumerate() {
+                            if !skipped_indices.contains(&idx)
+                                && st.pos >= seg.start
                                 && st.pos < seg.end - 0.5
-                                && (seg.end - last_skip_end).abs() > 0.5
                             {
-                                last_skip_end = seg.end;
-                                mpv_ipc::seek_absolute(seg.end);
-                                let _ = tx.send(BgResult::SponsorSkipped {
-                                    category: seg.category.clone(),
-                                });
+                                // Mark this and any overlapping segments skipped to prevent seek loops
+                                skipped_indices.insert(idx);
+                                for (j, other) in segments.iter().enumerate() {
+                                    if other.start < seg.end && other.end > seg.start {
+                                        skipped_indices.insert(j);
+                                    }
+                                }
+                                if !stop.load(Ordering::Relaxed) {
+                                    mpv_ipc::seek_absolute(seg.end);
+                                    let _ = tx.send(BgResult::SponsorSkipped {
+                                        category: seg.category.clone(),
+                                    });
+                                }
                                 break;
                             }
                         }
@@ -525,6 +586,10 @@ impl NewPipeApp {
     fn poll_bg(&mut self, ctx: &egui::Context) {
         self.thumbs.poll(ctx);
         let mut updated = false;
+
+        // Reap exited pop-out / Quick Play mpv processes so handles never leak
+        self.popout_mpvs
+            .retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
 
         // Detect if embedded mpv exited unexpectedly so the UI never stays stuck on a dead player box
         let mpv_exit = if let Some(child) = &mut self.active_mpv {
@@ -600,7 +665,11 @@ impl NewPipeApp {
                     if done == 1 || done % 10 == 0 || done == total {
                         self.feed_items = self
                             .db
-                            .list_feed(self.hide_watched, self.selected_group.as_deref())
+                            .list_feed(
+                                self.hide_watched,
+                                self.settings.hide_shorts,
+                                self.selected_group.as_deref(),
+                            )
                             .unwrap_or_default();
                     }
                     self.status = format!("Refreshing feed: {done}/{total} ({channel})");
@@ -614,7 +683,11 @@ impl NewPipeApp {
                     self.progress = None;
                     self.feed_items = self
                         .db
-                        .list_feed(self.hide_watched, self.selected_group.as_deref())
+                        .list_feed(
+                            self.hide_watched,
+                            self.settings.hide_shorts,
+                            self.selected_group.as_deref(),
+                        )
                         .unwrap_or_default();
                     self.status = if failed > 0 {
                         format!(
@@ -641,14 +714,20 @@ impl NewPipeApp {
                     if gen != self.nav_gen {
                         continue;
                     }
-                    self.busy = false;
-                    self.progress = None;
+                    self.nav_in_flight = None;
+                    if self.play_in_flight.is_none() && self.progress.is_none() {
+                        self.busy = false;
+                    }
                     match result {
                         Ok(info) => {
                             self.stop_embedded_player();
                             self.detail = None;
                             let name = info.name.clone().unwrap_or_else(|| "Channel".into());
-                            self.channel_page = Some(ChannelPageState { info });
+                            self.channel_page = Some(ChannelPageState {
+                                info,
+                                tab: ChannelTab::Videos,
+                                hide_watched: false,
+                            });
                             self.status = format!("Viewing channel: {name}");
                         }
                         Err(e) => {
@@ -660,8 +739,10 @@ impl NewPipeApp {
                     if gen != self.nav_gen {
                         continue;
                     }
-                    self.busy = false;
-                    self.progress = None;
+                    self.nav_in_flight = None;
+                    if self.play_in_flight.is_none() && self.progress.is_none() {
+                        self.busy = false;
+                    }
                     match result {
                         Ok(stream) => {
                             let langs = collect_audio_languages(&stream);
@@ -728,8 +809,10 @@ impl NewPipeApp {
                     if gen != self.play_gen {
                         continue;
                     }
-                    self.busy = false;
-                    self.progress = None;
+                    self.play_in_flight = None;
+                    if self.nav_in_flight.is_none() && self.progress.is_none() {
+                        self.busy = false;
+                    }
                     match result {
                         Ok((video_url, audio_url)) => {
                             if embed {
@@ -740,6 +823,12 @@ impl NewPipeApp {
                             } else {
                                 None
                             };
+                            let ipc_pipe = if embed && wid.is_some() {
+                                Some(mpv_ipc::embedded_pipe_path())
+                            } else {
+                                None
+                            };
+                            let active_gen = self.play_gen;
                             match player::play_in_mpv(
                                 &title,
                                 &video_url,
@@ -747,6 +836,7 @@ impl NewPipeApp {
                                 subtitle_url.as_deref(),
                                 audio_only,
                                 wid,
+                                ipc_pipe.as_deref(),
                                 resume_seconds,
                                 self.player_volume,
                                 self.player_muted,
@@ -755,15 +845,20 @@ impl NewPipeApp {
                                     if embed && wid.is_some() {
                                         self.active_mpv = Some(child);
                                         self.embedded_playing = true;
+                                        self.eof_handled_gen = None;
+                                        self.start_ipc_poller(url.clone(), active_gen);
+                                    } else {
+                                        self.popout_mpvs.push(child);
                                     }
-                                    self.start_ipc_poller(url.clone());
                                     let _ = self.db.add_history(&url, &title, &uploader);
                                     let _ = self.db.set_feed_watched(&url, true);
+                                    self.watched_urls.insert(url.clone());
                                     self.history_items = self.db.list_history().unwrap_or_default();
                                     self.feed_items = self
                                         .db
                                         .list_feed(
                                             self.hide_watched,
+                                            self.settings.hide_shorts,
                                             self.selected_group.as_deref(),
                                         )
                                         .unwrap_or_default();
@@ -807,6 +902,7 @@ impl NewPipeApp {
                     self.status = format!("Download failed: {e}");
                 }
                 BgResult::PlaybackProgress {
+                    gen,
                     url,
                     pos,
                     duration,
@@ -817,6 +913,9 @@ impl NewPipeApp {
                     volume,
                     muted,
                 } => {
+                    if gen != self.play_gen {
+                        continue;
+                    }
                     self.player_pos = pos as f64;
                     self.player_dur = duration as f64;
                     self.player_paused = paused;
@@ -830,14 +929,20 @@ impl NewPipeApp {
                     }
                     if duration > 0 && pos > 0 {
                         let _ = self.db.save_progress(&url, pos, duration);
+                        self.progress_map.insert(url.clone(), (pos, duration));
                         if let Some(d) = &mut self.detail {
                             if d.url == url {
                                 d.resume_seconds = pos;
                             }
                         }
                     }
-                    // Autoplay next video from Queue when current video finishes
-                    if eof_reached && self.settings.autoplay_queue && !self.busy {
+                    // Autoplay next video from Queue ONCE per playback generation when finished
+                    if eof_reached
+                        && self.settings.autoplay_queue
+                        && !self.busy
+                        && self.eof_handled_gen != Some(gen)
+                    {
+                        self.eof_handled_gen = Some(gen);
                         if let Some(next) = self.queue.pop_front() {
                             self.autoplay_next = true;
                             self.open_video_detail(next.url, &next.title);
@@ -876,7 +981,7 @@ impl NewPipeApp {
                     }
                 }
                 BgResult::UpdateInstallReady(Ok(())) => {
-                    self.stop_embedded_player();
+                    self.stop_all_players();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 BgResult::UpdateInstallReady(Err(e)) => {
@@ -884,6 +989,22 @@ impl NewPipeApp {
                     self.progress = None;
                     self.status = format!("Update failed: {e}");
                 }
+            }
+        }
+        // Periodic auto-refresh subscriptions timer
+        if self.settings.auto_refresh_subs
+            && self.settings.auto_refresh_interval_mins > 0
+            && !self.subscriptions.is_empty()
+        {
+            let interval =
+                Duration::from_secs(u64::from(self.settings.auto_refresh_interval_mins) * 60);
+            if !self.busy
+                && !self.video_fullscreen
+                && self.last_feed_refresh.map_or(true, |t| t.elapsed() >= interval)
+            {
+                self.start_refresh_feed();
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(30));
             }
         }
         if updated || self.busy {
@@ -897,6 +1018,7 @@ impl NewPipeApp {
         self.stop_embedded_player();
         self.nav_gen = self.nav_gen.wrapping_add(1);
         let gen = self.nav_gen;
+        self.nav_in_flight = Some(gen);
         self.busy = true;
         self.status = format!("Loading \"{title}\"...");
         let sidecar = self.sidecar.clone();
@@ -915,6 +1037,7 @@ impl NewPipeApp {
         self.stop_embedded_player();
         self.nav_gen = self.nav_gen.wrapping_add(1);
         let gen = self.nav_gen;
+        self.nav_in_flight = Some(gen);
         self.busy = true;
         self.status = format!("Loading channel \"{name}\"...");
         let sidecar = self.sidecar.clone();
@@ -972,6 +1095,7 @@ impl NewPipeApp {
 
         self.play_gen = self.play_gen.wrapping_add(1);
         let gen = self.play_gen;
+        self.play_in_flight = Some(gen);
         self.busy = true;
         self.status = format!("Preparing playback for \"{title}\"...");
         let tx = self.tx.clone();
@@ -1055,6 +1179,7 @@ impl NewPipeApp {
         let (resume_seconds, _) = self.db.get_progress(&url);
         self.play_gen = self.play_gen.wrapping_add(1);
         let gen = self.play_gen;
+        self.play_in_flight = Some(gen);
         self.busy = true;
         self.status = format!("Resolving stream for \"{title}\"...");
         let sidecar = self.sidecar.clone();
@@ -1084,6 +1209,7 @@ impl NewPipeApp {
             return;
         }
         self.nav_gen = self.nav_gen.wrapping_add(1);
+        self.nav_in_flight = None;
         self.autoplay_next = false;
         self.busy = true;
         let filter = self.search_filter.as_arg().to_string();
@@ -1133,6 +1259,7 @@ impl NewPipeApp {
             self.status = "No subscriptions to refresh.".into();
             return;
         }
+        self.last_feed_refresh = Some(Instant::now());
         self.busy = true;
         self.progress = Some((0, total));
         self.status = format!("Refreshing feed: 0/{total}...");
@@ -1181,13 +1308,14 @@ impl NewPipeApp {
                                 entries
                                     .into_iter()
                                     .map(|e| FeedItem {
+                                        is_short: e.is_short || e.url.contains("/shorts/"),
                                         url: e.url,
                                         channel_url: e.channel_url,
                                         title: e.title,
                                         uploader: e.uploader,
                                         watched: false,
                                         progress_seconds: 0,
-                                        duration: 0,
+                                        duration: e.duration,
                                         published_at: e.published_at,
                                     })
                                     .collect()
@@ -1261,7 +1389,7 @@ fn parse_res_height(res: Option<&str>) -> u32 {
 
 fn url_is_playable(url: &str) -> bool {
     let probe = if url.contains('?') {
-        format!("{url}&range=0-0")
+        format!("{url}&range=0-1023")
     } else {
         url.to_string()
     };
@@ -1269,17 +1397,35 @@ fn url_is_playable(url: &str) -> bool {
         .timeout(Duration::from_secs(5))
         .build();
     match agent.get(&probe).call() {
-        Ok(resp) => resp.status() < 400,
-        Err(_) => false,
+        Ok(resp) if resp.status() < 400 => {
+            use std::io::Read;
+            let mut b = [0u8; 1];
+            resp.into_reader().read(&mut b).map(|n| n > 0).unwrap_or(false)
+        }
+        _ => false,
     }
 }
 
-fn pick_stream_urls(
+fn is_preferred_audio_mp4(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("mime=audio%2fmp4") || lower.contains("mime=audio/mp4")
+}
+
+fn select_stream_urls_with_probe(
     stream: StreamResponse,
     pref: QualityPref,
     preferred_audio_lang: Option<&str>,
+    probe: impl Fn(&str) -> bool,
 ) -> Result<(String, Option<String>), String> {
-    let mut audios = stream.audio_streams.unwrap_or_default();
+    let audios = stream.audio_streams.unwrap_or_default();
+
+    let sort_audio = |list: &mut Vec<extractor::AudioOption>| {
+        list.sort_by_key(|a| {
+            let br = a.bitrate.unwrap_or(0);
+            let is_good_m4a = is_preferred_audio_mp4(&a.url) && br >= 96;
+            (std::cmp::Reverse(is_good_m4a), std::cmp::Reverse(br))
+        });
+    };
 
     let mut matching_audios: Vec<extractor::AudioOption> = if let Some(lang) = preferred_audio_lang
     {
@@ -1302,22 +1448,27 @@ fn pick_stream_urls(
         }
     };
 
-    matching_audios.sort_by_key(|a| std::cmp::Reverse(a.bitrate.unwrap_or(0)));
-    let best_audio = matching_audios
+    sort_audio(&mut matching_audios);
+    // Probe ALL matching audio candidates (not capped at 5), then fall back to all audio tracks
+    let mut best_playable_audio = matching_audios
         .iter()
-        .take(5)
-        .find(|a| url_is_playable(&a.url))
-        .or_else(|| matching_audios.first())
-        .or_else(|| {
-            audios.sort_by_key(|a| std::cmp::Reverse(a.bitrate.unwrap_or(0)));
-            audios.first()
-        })
+        .find(|a| probe(&a.url))
         .map(|a| a.url.clone());
 
+    if best_playable_audio.is_none() && matching_audios.len() != audios.len() {
+        let mut fallback_audios = audios.clone();
+        sort_audio(&mut fallback_audios);
+        best_playable_audio = fallback_audios
+            .iter()
+            .find(|a| probe(&a.url))
+            .map(|a| a.url.clone());
+    }
+
     if pref == QualityPref::AudioOnly {
-        return best_audio
+        return best_playable_audio
+            .or_else(|| matching_audios.first().map(|a| a.url.clone()))
             .map(|a| (a, None))
-            .ok_or_else(|| "No audio stream available.".into());
+            .ok_or_else(|| "No playable audio stream available.".into());
     }
 
     let mut videos = stream.video_streams.unwrap_or_default();
@@ -1325,7 +1476,7 @@ fn pick_stream_urls(
         return Err("No playable video stream found.".into());
     }
     videos.sort_by_key(|v| {
-        let is_mp4 = v.url.contains("mime=video%2Fmp4");
+        let is_mp4 = v.url.contains("mime=video%2Fmp4") || v.url.contains("mime=video/mp4");
         (
             std::cmp::Reverse(parse_res_height(v.resolution.as_deref())),
             std::cmp::Reverse(is_mp4),
@@ -1339,7 +1490,7 @@ fn pick_stream_urls(
         _ => None,
     };
 
-    let candidates: Vec<&extractor::StreamOption> = if let Some(cap) = max_h {
+    let filtered_videos: Vec<&extractor::StreamOption> = if let Some(cap) = max_h {
         let under: Vec<_> = videos
             .iter()
             .filter(|v| parse_res_height(v.resolution.as_deref()) <= cap)
@@ -1353,21 +1504,55 @@ fn pick_stream_urls(
         videos.iter().collect()
     };
 
+    // Never play a video-only stream silently if no separate audio track passed probe:
+    // prefer muxed (progressive) streams whenever `best_playable_audio` is None.
+    let muxed_videos: Vec<&extractor::StreamOption> = videos
+        .iter()
+        .filter(|v| v.is_video_only == Some(false))
+        .collect();
+
+    let candidates: Vec<&extractor::StreamOption> =
+        if best_playable_audio.is_none() && !muxed_videos.is_empty() {
+            muxed_videos.clone()
+        } else {
+            filtered_videos
+        };
+
     let chosen = candidates
         .iter()
         .take(8)
         .copied()
-        .find(|v| url_is_playable(&v.url))
+        .find(|v| probe(&v.url))
         .or_else(|| candidates.first().copied())
         .unwrap();
 
+    if chosen.is_video_only.unwrap_or(false) && best_playable_audio.is_none() {
+        if let Some(muxed) = muxed_videos
+            .iter()
+            .copied()
+            .find(|v| probe(&v.url))
+            .or_else(|| muxed_videos.first().copied())
+        {
+            return Ok((muxed.url.clone(), None));
+        }
+        return Err("No playable audio track found for this video.".into());
+    }
+
     let audio_url = if chosen.is_video_only.unwrap_or(false) {
-        best_audio
+        best_playable_audio
     } else {
         None
     };
 
     Ok((chosen.url.clone(), audio_url))
+}
+
+fn pick_stream_urls(
+    stream: StreamResponse,
+    pref: QualityPref,
+    preferred_audio_lang: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    select_stream_urls_with_probe(stream, pref, preferred_audio_lang, url_is_playable)
 }
 
 fn fmt_duration(secs: Option<i64>) -> String {
@@ -1821,13 +2006,26 @@ impl NewPipeApp {
         let mut do_sub = None;
         let mut do_unsub = None;
         let mut open_vid = None;
+        let mut to_quick_play = None;
+        let mut to_enqueue = None;
+        let mut to_add_pl = None;
+        let mut toggle_watch: Option<(String, String, String, bool)> = None;
+        let mut save_settings = false;
         let busy = self.busy;
+        let active_pl = self.selected_playlist;
+        let view_mode = self.view_mode;
 
-        if let Some(cp) = &self.channel_page {
+        if let Some(cp) = &mut self.channel_page {
             let name = cp.info.name.clone().unwrap_or_else(|| "Channel".into());
             let url = cp.info.url.clone().unwrap_or_default();
             let subs_count = fmt_count(cp.info.subscriber_count.unwrap_or(-1));
             let desc = cp.info.description.clone().unwrap_or_default();
+            let raw_videos = cp.info.videos.clone().unwrap_or_default();
+            let raw_shorts = cp.info.shorts.clone().unwrap_or_default();
+            let video_count = raw_videos.len();
+            let short_count = raw_shorts.len();
+            let mut cur_tab = cp.tab;
+            let mut hide_watched = cp.hide_watched;
             let subbed_url = self.find_subscribed_url(&url, &name);
 
             ui.horizontal(|ui| {
@@ -1877,47 +2075,338 @@ impl NewPipeApp {
                         .size(12.0),
                 );
             }
-            ui.add_space(8.0);
+            ui.add_space(6.0);
+
+            // Channel tabs + filters toolbar
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(cur_tab == ChannelTab::Videos, format!("Videos ({video_count})"))
+                    .clicked()
+                {
+                    cur_tab = ChannelTab::Videos;
+                }
+                if short_count > 0 {
+                    if ui
+                        .selectable_label(
+                            cur_tab == ChannelTab::Shorts,
+                            format!("Shorts ({short_count})"),
+                        )
+                        .clicked()
+                    {
+                        cur_tab = ChannelTab::Shorts;
+                    }
+                    if ui
+                        .selectable_label(cur_tab == ChannelTab::All, "All")
+                        .clicked()
+                    {
+                        cur_tab = ChannelTab::All;
+                    }
+                }
+                ui.separator();
+                ui.checkbox(&mut hide_watched, "Hide watched");
+                if ui
+                    .checkbox(&mut self.settings.hide_shorts, "Hide Shorts")
+                    .changed()
+                {
+                    save_settings = true;
+                }
+            });
+            if let Some(cp_mut) = &mut self.channel_page {
+                cp_mut.tab = cur_tab;
+                cp_mut.hide_watched = hide_watched;
+            }
+            ui.add_space(4.0);
             ui.separator();
 
-            let videos = cp.info.videos.clone().unwrap_or_default();
+            let mut list: Vec<extractor::FeedEntry> = match cur_tab {
+                ChannelTab::Videos => raw_videos,
+                ChannelTab::Shorts => raw_shorts,
+                ChannelTab::All => {
+                    let mut combined = raw_videos;
+                    combined.extend(raw_shorts);
+                    combined
+                }
+            };
+            list.retain(|v| {
+                let is_short = v.is_short || v.url.contains("/shorts/");
+                if self.settings.hide_shorts && is_short {
+                    return false;
+                }
+                if hide_watched && self.watched_urls.contains(&v.url) {
+                    return false;
+                }
+                true
+            });
+
             let avail_w = ui.available_width();
             egui::ScrollArea::vertical().show(ui, |ui| {
-                if videos.is_empty() {
-                    ui.label("No recent videos found for this channel.");
+                if list.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No matching videos found for this channel.")
+                            .color(NP_TEXT_MUTED),
+                    );
                 } else {
-                    let cols = ((avail_w / 265.0).floor() as usize).max(1);
-                    let card_w = (avail_w - (cols as f32 - 1.0) * 12.0 - 18.0) / cols as f32;
-                    for chunk in videos.chunks(cols) {
-                        ui.horizontal_top(|ui| {
-                            for v in chunk {
+                    let format_meta = |v: &extractor::FeedEntry| -> String {
+                        let mut parts = Vec::new();
+                        if v.view_count > 0 {
+                            parts.push(format!("{} views", fmt_count(v.view_count)));
+                        }
+                        let date = v
+                            .upload_date_text
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| fmt_relative_time(v.published_at));
+                        if !date.is_empty() {
+                            parts.push(date);
+                        }
+                        parts.join(" • ")
+                    };
+                    match view_mode {
+                        ViewMode::Grid => {
+                            let cols = ((avail_w / 265.0).floor() as usize).max(1);
+                            let card_w =
+                                (avail_w - (cols as f32 - 1.0) * 12.0 - 18.0) / cols as f32;
+                            for chunk in list.chunks(cols) {
+                                ui.horizontal_top(|ui| {
+                                    for v in chunk {
+                                        let tex = self.thumbs.get_or_request(&v.url);
+                                        let meta = format_meta(v);
+                                        let is_short = v.is_short || v.url.contains("/shorts/");
+                                        let dur_badge = if v.duration > 0 {
+                                            fmt_duration(Some(v.duration))
+                                        } else if is_short {
+                                            "SHORT".to_string()
+                                        } else {
+                                            String::new()
+                                        };
+                                        let is_watched = self.watched_urls.contains(&v.url);
+                                        let (prog, pdur) = self
+                                            .progress_map
+                                            .get(&v.url)
+                                            .copied()
+                                            .unwrap_or((0, 0));
+                                        let frac = progress_fraction(
+                                            is_watched,
+                                            prog,
+                                            pdur.max(v.duration),
+                                        );
+                                        let uploader = if v.uploader.is_empty() {
+                                            name.as_str()
+                                        } else {
+                                            v.uploader.as_str()
+                                        };
+                                        if render_grid_card(
+                                            ui,
+                                            card_w,
+                                            tex,
+                                            &v.title,
+                                            "",
+                                            &meta,
+                                            &dur_badge,
+                                            frac,
+                                            |ui| {
+                                                if ui
+                                                    .small_button("▶")
+                                                    .on_hover_text("Quick play")
+                                                    .clicked()
+                                                {
+                                                    to_quick_play = Some((
+                                                        v.url.clone(),
+                                                        v.title.clone(),
+                                                        uploader.to_string(),
+                                                    ));
+                                                }
+                                                if ui
+                                                    .small_button("+Q")
+                                                    .on_hover_text("Add to Queue")
+                                                    .clicked()
+                                                {
+                                                    to_enqueue = Some(QueueEntry {
+                                                        url: v.url.clone(),
+                                                        title: v.title.clone(),
+                                                        uploader: uploader.to_string(),
+                                                    });
+                                                }
+                                                let w_lbl = if is_watched { "✓" } else { "○" };
+                                                if ui
+                                                    .small_button(w_lbl)
+                                                    .on_hover_text(if is_watched {
+                                                        "Mark unwatched"
+                                                    } else {
+                                                        "Mark watched"
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    toggle_watch = Some((
+                                                        v.url.clone(),
+                                                        v.title.clone(),
+                                                        uploader.to_string(),
+                                                        !is_watched,
+                                                    ));
+                                                }
+                                                if let Some(pid) = active_pl {
+                                                    if ui
+                                                        .small_button("+")
+                                                        .on_hover_text("Add to active playlist")
+                                                        .clicked()
+                                                    {
+                                                        to_add_pl = Some((
+                                                            pid,
+                                                            v.url.clone(),
+                                                            v.title.clone(),
+                                                            uploader.to_string(),
+                                                        ));
+                                                    }
+                                                } else {
+                                                    ui.add_enabled(
+                                                        false,
+                                                        egui::Button::new("+").small(),
+                                                    )
+                                                    .on_disabled_hover_text(
+                                                        "Select a playlist in the Playlists tab first",
+                                                    );
+                                                }
+                                            },
+                                        ) == CardClick::OpenVideo
+                                        {
+                                            open_vid = Some((v.url.clone(), v.title.clone()));
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                                ui.add_space(8.0);
+                            }
+                        }
+                        ViewMode::List => {
+                            for v in &list {
                                 let tex = self.thumbs.get_or_request(&v.url);
-                                let rel = fmt_relative_time(v.published_at);
-                                if render_grid_card(
+                                let meta = format_meta(v);
+                                let is_short = v.is_short || v.url.contains("/shorts/");
+                                let dur_badge = if v.duration > 0 {
+                                    fmt_duration(Some(v.duration))
+                                } else if is_short {
+                                    "SHORT".to_string()
+                                } else {
+                                    String::new()
+                                };
+                                let is_watched = self.watched_urls.contains(&v.url);
+                                let (prog, pdur) = self
+                                    .progress_map
+                                    .get(&v.url)
+                                    .copied()
+                                    .unwrap_or((0, 0));
+                                let frac =
+                                    progress_fraction(is_watched, prog, pdur.max(v.duration));
+                                let uploader = if v.uploader.is_empty() {
+                                    name.as_str()
+                                } else {
+                                    v.uploader.as_str()
+                                };
+                                if render_list_row(
                                     ui,
-                                    card_w,
                                     tex,
                                     &v.title,
                                     "",
-                                    &rel,
-                                    "",
-                                    0.0,
-                                    |_ui| {},
+                                    &meta,
+                                    &dur_badge,
+                                    frac,
+                                    |ui| {
+                                        if ui
+                                            .small_button("▶ Quick Play")
+                                            .clicked()
+                                        {
+                                            to_quick_play = Some((
+                                                v.url.clone(),
+                                                v.title.clone(),
+                                                uploader.to_string(),
+                                            ));
+                                        }
+                                        if ui.small_button("+ Queue").clicked() {
+                                            to_enqueue = Some(QueueEntry {
+                                                url: v.url.clone(),
+                                                title: v.title.clone(),
+                                                uploader: uploader.to_string(),
+                                            });
+                                        }
+                                        let w_lbl = if is_watched {
+                                            "Watched ✓"
+                                        } else {
+                                            "Mark Watched"
+                                        };
+                                        if ui.small_button(w_lbl).clicked() {
+                                            toggle_watch = Some((
+                                                v.url.clone(),
+                                                v.title.clone(),
+                                                uploader.to_string(),
+                                                !is_watched,
+                                            ));
+                                        }
+                                        if let Some(pid) = active_pl {
+                                            if ui.small_button("+ Playlist").clicked() {
+                                                to_add_pl = Some((
+                                                    pid,
+                                                    v.url.clone(),
+                                                    v.title.clone(),
+                                                    uploader.to_string(),
+                                                ));
+                                            }
+                                        }
+                                    },
                                 ) == CardClick::OpenVideo
                                 {
                                     open_vid = Some((v.url.clone(), v.title.clone()));
                                 }
-                                ui.add_space(4.0);
                             }
-                        });
-                        ui.add_space(8.0);
+                        }
                     }
                 }
             });
         }
 
+        if save_settings {
+            self.settings.save();
+            self.feed_items = self
+                .db
+                .list_feed(
+                    self.hide_watched,
+                    self.settings.hide_shorts,
+                    self.selected_group.as_deref(),
+                )
+                .unwrap_or_default();
+        }
+        if let Some((u, t, up, w)) = toggle_watch {
+            let _ = self.db.toggle_watched_any(&u, &t, &up, w);
+            if w {
+                self.watched_urls.insert(u.clone());
+            } else {
+                self.watched_urls.remove(&u);
+            }
+            self.history_items = self.db.list_history().unwrap_or_default();
+            self.feed_items = self
+                .db
+                .list_feed(
+                    self.hide_watched,
+                    self.settings.hide_shorts,
+                    self.selected_group.as_deref(),
+                )
+                .unwrap_or_default();
+        }
+        if let Some(entry) = to_enqueue {
+            self.status = format!("Queued: {}", entry.title);
+            self.queue.push_back(entry);
+        }
+        if let Some((pid, url, title, up)) = to_add_pl {
+            let _ = self.db.add_to_playlist(pid, &url, &title, &up);
+            self.playlist_items = self.db.list_playlist_items(pid).unwrap_or_default();
+            self.status = format!("Added \"{title}\" to active playlist.");
+        }
         if go_back {
             self.nav_gen = self.nav_gen.wrapping_add(1);
+            self.nav_in_flight = None;
+            if self.play_in_flight.is_none() && self.progress.is_none() {
+                self.busy = false;
+            }
             self.autoplay_next = false;
             self.channel_page = None;
         }
@@ -1929,7 +2418,9 @@ impl NewPipeApp {
             self.reload_all();
             self.status = format!("Unsubscribed from {n}.");
         }
-        if let Some((u, t)) = open_vid {
+        if let Some((u, t, up)) = to_quick_play {
+            self.quick_play(u, t, up);
+        } else if let Some((u, t)) = open_vid {
             self.open_video_detail(u, &t);
         }
     }
@@ -2755,6 +3246,10 @@ impl NewPipeApp {
             }
             self.stop_embedded_player();
             self.nav_gen = self.nav_gen.wrapping_add(1);
+            self.nav_in_flight = None;
+            if self.play_in_flight.is_none() && self.progress.is_none() {
+                self.busy = false;
+            }
             self.autoplay_next = false;
             self.detail = None;
         }
@@ -2795,7 +3290,7 @@ impl NewPipeApp {
 
 impl Drop for NewPipeApp {
     fn drop(&mut self) {
-        self.stop_embedded_player();
+        self.stop_all_players();
     }
 }
 
@@ -2819,10 +3314,18 @@ impl eframe::App for NewPipeApp {
             } else if self.detail.is_some() {
                 self.stop_embedded_player();
                 self.nav_gen = self.nav_gen.wrapping_add(1);
+                self.nav_in_flight = None;
+                if self.play_in_flight.is_none() && self.progress.is_none() {
+                    self.busy = false;
+                }
                 self.autoplay_next = false;
                 self.detail = None;
             } else if self.channel_page.is_some() {
                 self.nav_gen = self.nav_gen.wrapping_add(1);
+                self.nav_in_flight = None;
+                if self.play_in_flight.is_none() && self.progress.is_none() {
+                    self.busy = false;
+                }
                 self.autoplay_next = false;
                 self.channel_page = None;
             }
@@ -2994,7 +3497,12 @@ impl eframe::App for NewPipeApp {
                     }
                 });
                 if clear_subpages {
+                    self.stop_embedded_player();
                     self.nav_gen = self.nav_gen.wrapping_add(1);
+                    self.nav_in_flight = None;
+                    if self.play_in_flight.is_none() && self.progress.is_none() {
+                        self.busy = false;
+                    }
                     self.autoplay_next = false;
                     self.detail = None;
                     self.channel_page = None;
@@ -3078,11 +3586,13 @@ impl eframe::App for NewPipeApp {
                             {
                                 self.busy = true;
                                 self.status = format!("Downloading RustPipe {}...", upd.version);
+                                let expected_sha256 = upd.zip_sha256.clone();
                                 let tx = self.tx.clone();
                                 thread::spawn(move || {
                                     let tx_prog = tx.clone();
                                     let res = updater::download_and_apply_update(
                                         &zip_url,
+                                        expected_sha256.as_deref(),
                                         |done, total| {
                                             let _ = tx_prog.send(BgResult::UpdateInstallProgress {
                                                 done_mb: done as f32 / (1024.0 * 1024.0),
@@ -3160,7 +3670,25 @@ impl eframe::App for NewPipeApp {
                             if ui.checkbox(&mut self.hide_watched, "Hide watched").changed() {
                                 self.feed_items = self
                                     .db
-                                    .list_feed(self.hide_watched, self.selected_group.as_deref())
+                                    .list_feed(
+                                        self.hide_watched,
+                                        self.settings.hide_shorts,
+                                        self.selected_group.as_deref(),
+                                    )
+                                    .unwrap_or_default();
+                            }
+                            if ui
+                                .checkbox(&mut self.settings.hide_shorts, "Hide Shorts")
+                                .changed()
+                            {
+                                self.settings.save();
+                                self.feed_items = self
+                                    .db
+                                    .list_feed(
+                                        self.hide_watched,
+                                        self.settings.hide_shorts,
+                                        self.selected_group.as_deref(),
+                                    )
                                     .unwrap_or_default();
                             }
                             if !self.feed_items.is_empty()
@@ -3174,8 +3702,13 @@ impl eframe::App for NewPipeApp {
                                     .mark_all_feed_watched(self.selected_group.as_deref());
                                 self.feed_items = self
                                     .db
-                                    .list_feed(self.hide_watched, self.selected_group.as_deref())
+                                    .list_feed(
+                                        self.hide_watched,
+                                        self.settings.hide_shorts,
+                                        self.selected_group.as_deref(),
+                                    )
                                     .unwrap_or_default();
+                                self.watched_urls = self.db.list_watched_urls().unwrap_or_default();
                                 self.status = "Marked all feed items as watched.".into();
                             }
                             // Channel Group filter pills
@@ -3201,6 +3734,7 @@ impl eframe::App for NewPipeApp {
                                         .db
                                         .list_feed(
                                             self.hide_watched,
+                                            self.settings.hide_shorts,
                                             self.selected_group.as_deref(),
                                         )
                                         .unwrap_or_default();
@@ -3409,9 +3943,18 @@ impl eframe::App for NewPipeApp {
 
                         if let Some((u, w)) = toggle_watch {
                             let _ = self.db.set_feed_watched(&u, w);
+                            if w {
+                                self.watched_urls.insert(u.clone());
+                            } else {
+                                self.watched_urls.remove(&u);
+                            }
                             self.feed_items = self
                                 .db
-                                .list_feed(self.hide_watched, self.selected_group.as_deref())
+                                .list_feed(
+                                    self.hide_watched,
+                                    self.settings.hide_shorts,
+                                    self.selected_group.as_deref(),
+                                )
                                 .unwrap_or_default();
                         }
                         if let Some(entry) = to_enqueue {
@@ -3451,13 +3994,22 @@ impl eframe::App for NewPipeApp {
                         ui.add_space(10.0);
                         let mut to_open = None;
                         let mut to_open_ch = None;
+                        let hide_shorts = self.settings.hide_shorts;
+                        let filtered_trending: Vec<&SearchItem> = self
+                            .trending_results
+                            .iter()
+                            .filter(|item| {
+                                !(hide_shorts
+                                    && (item.is_short || item.url.contains("/shorts/")))
+                            })
+                            .collect();
                         let avail_w = ui.available_width();
                         egui::ScrollArea::vertical().show(ui, |ui| match self.view_mode {
                             ViewMode::Grid => {
                                 let cols = ((avail_w / 265.0).floor() as usize).max(1);
                                 let card_w =
                                     (avail_w - (cols as f32 - 1.0) * 12.0 - 18.0) / cols as f32;
-                                for chunk in self.trending_results.chunks(cols) {
+                                for chunk in filtered_trending.chunks(cols) {
                                     ui.horizontal_top(|ui| {
                                         for item in chunk {
                                             let tex = self.thumbs.get_or_request(&item.url);
@@ -3486,7 +4038,7 @@ impl eframe::App for NewPipeApp {
                                 }
                             }
                             ViewMode::List => {
-                                for item in &self.trending_results {
+                                for item in &filtered_trending {
                                     let tex = self.thumbs.get_or_request(&item.url);
                                     let dur = fmt_duration(item.duration);
                                     let up = item.uploader_name.as_deref().unwrap_or("");
@@ -3709,20 +4261,33 @@ impl eframe::App for NewPipeApp {
                                 .color(NP_TEXT_MUTED),
                             );
                         } else {
+                            let hide_shorts = self.settings.hide_shorts;
+                            let filtered_search: Vec<&SearchItem> = self
+                                .search_results
+                                .iter()
+                                .filter(|item| {
+                                    !(hide_shorts
+                                        && (item.is_short || item.url.contains("/shorts/")))
+                                })
+                                .collect();
                             let avail_w = ui.available_width();
                             egui::ScrollArea::vertical().show(ui, |ui| match self.view_mode {
                                 ViewMode::Grid => {
                                     let cols = ((avail_w / 265.0).floor() as usize).max(1);
                                     let card_w =
                                         (avail_w - (cols as f32 - 1.0) * 12.0 - 18.0) / cols as f32;
-                                    for chunk in self.search_results.chunks(cols) {
+                                    for chunk in filtered_search.chunks(cols) {
                                         ui.horizontal_top(|ui| {
                                             for item in chunk {
                                                 let is_ch =
                                                     item.item_type.as_deref() == Some("channel");
+                                                let is_pl =
+                                                    item.item_type.as_deref() == Some("playlist");
                                                 let tex = self.thumbs.get_or_request(&item.url);
                                                 let dur = if is_ch {
                                                     "CHANNEL".to_string()
+                                                } else if is_pl {
+                                                    "PLAYLIST".to_string()
                                                 } else {
                                                     fmt_duration(item.duration)
                                                 };
@@ -3739,6 +4304,7 @@ impl eframe::App for NewPipeApp {
                                                     0.0,
                                                     |ui| {
                                                         if !is_ch
+                                                            && !is_pl
                                                             && ui
                                                                 .small_button("▶")
                                                                 .on_hover_text("Quick play")
@@ -3755,7 +4321,7 @@ impl eframe::App for NewPipeApp {
                                                                 to_sub = Some(up_url.clone());
                                                             }
                                                         }
-                                                        if !is_ch {
+                                                        if !is_ch && !is_pl {
                                                             if let Some(pid) = active_pl {
                                                                 if ui.small_button("+").clicked() {
                                                                     to_add_pl = Some((
@@ -3774,6 +4340,10 @@ impl eframe::App for NewPipeApp {
                                                             to_open_ch = Some((
                                                                 item.url.clone(),
                                                                 item.name.clone(),
+                                                            ));
+                                                        } else if is_pl {
+                                                            ctx.open_url(egui::OpenUrl::new_tab(
+                                                                &item.url,
                                                             ));
                                                         } else {
                                                             to_open = Some((
@@ -3799,11 +4369,14 @@ impl eframe::App for NewPipeApp {
                                     }
                                 }
                                 ViewMode::List => {
-                                    for item in &self.search_results {
+                                    for item in &filtered_search {
                                         let is_ch = item.item_type.as_deref() == Some("channel");
+                                        let is_pl = item.item_type.as_deref() == Some("playlist");
                                         let tex = self.thumbs.get_or_request(&item.url);
                                         let dur = if is_ch {
                                             "CHANNEL".to_string()
+                                        } else if is_pl {
+                                            "PLAYLIST".to_string()
                                         } else {
                                             fmt_duration(item.duration)
                                         };
@@ -3818,6 +4391,7 @@ impl eframe::App for NewPipeApp {
                                             0.0,
                                             |ui| {
                                                 if !is_ch
+                                                    && !is_pl
                                                     && ui.small_button("▶ Quick Play").clicked()
                                                 {
                                                     to_quick_play = Some((
@@ -3831,7 +4405,7 @@ impl eframe::App for NewPipeApp {
                                                         to_sub = Some(up_url.clone());
                                                     }
                                                 }
-                                                if !is_ch {
+                                                if !is_ch && !is_pl {
                                                     if let Some(pid) = active_pl {
                                                         if ui.small_button("+ Playlist").clicked() {
                                                             to_add_pl = Some((
@@ -3999,6 +4573,7 @@ impl eframe::App for NewPipeApp {
                         let mut to_open = None;
                         let mut to_remove = None;
                         let mut play_all = false;
+                        let mut queue_all = false;
                         if let Some(pid) = self.selected_playlist {
                             if !self.playlist_items.is_empty() {
                                 ui.horizontal(|ui| {
@@ -4015,6 +4590,13 @@ impl eframe::App for NewPipeApp {
                                         .clicked()
                                     {
                                         play_all = true;
+                                    }
+                                    if ui
+                                        .button("Queue All")
+                                        .on_hover_text("Append all playlist videos to the end of the Queue")
+                                        .clicked()
+                                    {
+                                        queue_all = true;
                                     }
                                     ui.label(
                                         egui::RichText::new(format!(
@@ -4058,12 +4640,26 @@ impl eframe::App for NewPipeApp {
                                 .color(NP_TEXT_MUTED),
                             );
                         }
-                        if play_all {
+                        if queue_all {
+                            let count = self.playlist_items.len();
+                            for item in &self.playlist_items {
+                                self.queue.push_back(QueueEntry {
+                                    url: item.stream_url.clone(),
+                                    title: item.title.clone(),
+                                    uploader: item.uploader.clone(),
+                                });
+                            }
+                            self.status = if self.settings.autoplay_queue {
+                                format!("Added {count} videos to queue.")
+                            } else {
+                                format!("Added {count} videos to queue. Enable Auto-play next in Settings for continuous playback.")
+                            };
+                        } else if play_all {
                             let items = self.playlist_items.clone();
                             if let Some((first, rest)) = items.split_first() {
-                                self.queue.clear();
-                                for r in rest {
-                                    self.queue.push_back(QueueEntry {
+                                // Prepend remaining playlist items in order without wiping existing queue entries
+                                for r in rest.iter().rev() {
+                                    self.queue.push_front(QueueEntry {
                                         url: r.stream_url.clone(),
                                         title: r.title.clone(),
                                         uploader: r.uploader.clone(),
@@ -4071,6 +4667,12 @@ impl eframe::App for NewPipeApp {
                                 }
                                 self.autoplay_next = true;
                                 self.open_video_detail(first.stream_url.clone(), &first.title);
+                                if !self.settings.autoplay_queue {
+                                    self.status = format!(
+                                        "Loading \"{}\"... (Enable Auto-play next from Queue in Settings for continuous playback.)",
+                                        first.title
+                                    );
+                                }
                             }
                         } else if let Some((u, t)) = to_open {
                             self.open_video_detail(u, &t);
@@ -4085,6 +4687,7 @@ impl eframe::App for NewPipeApp {
                         if ui.button("Clear History").clicked() {
                             let _ = self.db.clear_history();
                             self.history_items.clear();
+                            self.watched_urls = self.db.list_watched_urls().unwrap_or_default();
                         }
                         ui.add_space(8.0);
                         let mut to_open = None;
@@ -4124,10 +4727,102 @@ impl eframe::App for NewPipeApp {
                         if ui
                             .checkbox(
                                 &mut self.settings.auto_refresh_subs,
-                                "Auto-refresh subscriptions on startup",
+                                "Auto-refresh subscriptions (on startup & periodically)",
                             )
                             .changed()
                         {
+                            changed = true;
+                        }
+                        if self.settings.auto_refresh_subs {
+                            ui.indent("auto_refresh_interval_indent", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Refresh interval:");
+                                    let preset_label = match self.settings.auto_refresh_interval_mins {
+                                        0 => "Startup only".to_string(),
+                                        15 => "Every 15 min".to_string(),
+                                        30 => "Every 30 min".to_string(),
+                                        60 => "Every 1 hour".to_string(),
+                                        120 => "Every 2 hours".to_string(),
+                                        240 => "Every 4 hours".to_string(),
+                                        360 => "Every 6 hours".to_string(),
+                                        720 => "Every 12 hours".to_string(),
+                                        1440 => "Every 24 hours".to_string(),
+                                        m => format!("Custom ({m} min)"),
+                                    };
+                                    egui::ComboBox::from_id_salt("refresh_interval_combo")
+                                        .selected_text(preset_label)
+                                        .show_ui(ui, |ui| {
+                                            for (mins, lbl) in [
+                                                (0u32, "Startup only (0m)"),
+                                                (15, "15 min"),
+                                                (30, "30 min"),
+                                                (60, "1 hour"),
+                                                (120, "2 hours"),
+                                                (240, "4 hours"),
+                                                (360, "6 hours"),
+                                                (720, "12 hours"),
+                                                (1440, "24 hours"),
+                                            ] {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut self.settings.auto_refresh_interval_mins,
+                                                        mins,
+                                                        lbl,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                    ui.label("Custom:");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(
+                                                &mut self.settings.auto_refresh_interval_mins,
+                                            )
+                                            .range(0..=1440)
+                                            .suffix(" min"),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    if self.settings.auto_refresh_interval_mins > 0 {
+                                        let interval_secs =
+                                            u64::from(self.settings.auto_refresh_interval_mins) * 60;
+                                        let rem_secs = match self.last_feed_refresh {
+                                            Some(t) => interval_secs
+                                                .saturating_sub(t.elapsed().as_secs()),
+                                            None => 0,
+                                        };
+                                        let rem_mins = (rem_secs + 59) / 60;
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Next refresh in {rem_mins}m"
+                                            ))
+                                            .color(NP_TEXT_MUTED)
+                                            .size(12.0),
+                                        );
+                                    }
+                                });
+                            });
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.settings.hide_shorts,
+                                "Hide YouTube Shorts (Feed, Channels, Search, Trending)",
+                            )
+                            .changed()
+                        {
+                            self.feed_items = self
+                                .db
+                                .list_feed(
+                                    self.hide_watched,
+                                    self.settings.hide_shorts,
+                                    self.selected_group.as_deref(),
+                                )
+                                .unwrap_or_default();
                             changed = true;
                         }
                         if ui
@@ -4286,33 +4981,70 @@ impl eframe::App for NewPipeApp {
                             if ui.button("Restore Backup…").clicked() {
                                 if let Some(picked) = file_dialog::pick_db_file() {
                                     let dst = paths::db_path();
-                                    let wal = dst.with_file_name("rustpipe.db-wal");
-                                    let shm = dst.with_file_name("rustpipe.db-shm");
-                                    // Close the live DB handle before removing WAL/SHM sidecars and overwriting
-                                    self.db = Database::open(":memory:")
-                                        .expect("Failed to open temporary database");
-                                    let _ = std::fs::remove_file(&wal);
-                                    let _ = std::fs::remove_file(&shm);
-                                    match std::fs::copy(&picked, &dst) {
-                                        Ok(_) => match Database::open(&dst.to_string_lossy()) {
-                                            Ok(new_db) => {
-                                                self.db = new_db;
-                                                self.reload_all();
-                                                self.status =
-                                                    "Backup restored successfully!".into();
+                                    let picked_path = std::path::Path::new(&picked);
+                                    let same_file = std::fs::canonicalize(picked_path)
+                                        .ok()
+                                        .zip(std::fs::canonicalize(&dst).ok())
+                                        .map(|(a, b)| a == b)
+                                        .unwrap_or(picked_path == dst.as_path());
+                                    if same_file {
+                                        self.status =
+                                            "Restore cancelled: selected file is already the active database."
+                                                .into();
+                                    } else if let Err(e) = Database::validate_backup(picked_path) {
+                                        self.status = format!("Invalid backup file: {e}");
+                                    } else {
+                                        // Snapshot current live DB safely before replacing; abort if snapshot fails
+                                        let rollback = dst.with_extension("db.rollback");
+                                        let staged = dst.with_extension("db.restore_tmp");
+                                        if let Err(e) = self.db.backup_to(&rollback) {
+                                            self.status = format!(
+                                                "Restore aborted (could not back up current DB): {e}"
+                                            );
+                                        } else {
+                                            match std::fs::copy(&picked, &staged) {
+                                                Ok(_) => {
+                                                    let wal = dst.with_file_name("rustpipe.db-wal");
+                                                    let shm = dst.with_file_name("rustpipe.db-shm");
+                                                    self.db = Database::open(":memory:")
+                                                        .expect("Failed to open temporary database");
+                                                    let _ = std::fs::remove_file(&wal);
+                                                    let _ = std::fs::remove_file(&shm);
+                                                    if dst.exists() {
+                                                        let _ = std::fs::remove_file(&dst);
+                                                    }
+                                                    let replace_res = std::fs::rename(&staged, &dst);
+                                                    match replace_res.and_then(|_| {
+                                                        Database::open(&dst.to_string_lossy())
+                                                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+                                                    }) {
+                                                        Ok(new_db) => {
+                                                            let _ = std::fs::remove_file(&rollback);
+                                                            self.db = new_db;
+                                                            self.reload_all();
+                                                            self.status =
+                                                                "Backup restored successfully!".into();
+                                                        }
+                                                        Err(e) => {
+                                                            let _ = std::fs::remove_file(&staged);
+                                                            let _ = std::fs::copy(&rollback, &dst);
+                                                            let _ = std::fs::remove_file(&rollback);
+                                                            self.db = Database::open(&dst.to_string_lossy())
+                                                                .expect("Failed to reopen database after rollback");
+                                                            self.reload_all();
+                                                            self.status = format!(
+                                                                "Restore failed (rolled back): {e}"
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    let _ = std::fs::remove_file(&staged);
+                                                    let _ = std::fs::remove_file(&rollback);
+                                                    self.status =
+                                                        format!("Restore staging failed: {e}");
+                                                }
                                             }
-                                            Err(e) => {
-                                                self.status =
-                                                    format!("Restore reopen failed: {e}");
-                                            }
-                                        },
-                                        Err(e) => {
-                                            if let Ok(existing) =
-                                                Database::open(&dst.to_string_lossy())
-                                            {
-                                                self.db = existing;
-                                            }
-                                            self.status = format!("Restore failed: {e}");
                                         }
                                     }
                                 }
@@ -4352,4 +5084,118 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(NewPipeApp::new()))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_stream(
+        videos: Vec<extractor::StreamOption>,
+        audios: Vec<extractor::AudioOption>,
+    ) -> StreamResponse {
+        StreamResponse {
+            ok: true,
+            title: Some("Test".into()),
+            uploader: Some("Chan".into()),
+            uploader_url: None,
+            duration: Some(100),
+            view_count: Some(10),
+            like_count: Some(1),
+            upload_date: None,
+            description: None,
+            video_streams: Some(videos),
+            audio_streams: Some(audios),
+            subtitles: None,
+            chapters: None,
+            related: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn audio_selection_prefers_playable_m4a_over_webm() {
+        let s = mk_stream(
+            vec![extractor::StreamOption {
+                url: "https://example.com/v?mime=video%2Fmp4".into(),
+                resolution: Some("1080p".into()),
+                is_video_only: Some(true),
+            }],
+            vec![
+                extractor::AudioOption {
+                    url: "https://example.com/a251?mime=audio%2Fwebm".into(),
+                    bitrate: Some(160),
+                    track_name: None,
+                    locale: None,
+                    track_type: Some("ORIGINAL".into()),
+                },
+                extractor::AudioOption {
+                    url: "https://example.com/a140?mime=audio%2Fmp4".into(),
+                    bitrate: Some(128),
+                    track_name: None,
+                    locale: None,
+                    track_type: Some("ORIGINAL".into()),
+                },
+            ],
+        );
+        let (v, a) = select_stream_urls_with_probe(s, QualityPref::Q1080p, None, |_| true).unwrap();
+        assert!(v.contains("video%2Fmp4"));
+        assert_eq!(a.as_deref(), Some("https://example.com/a140?mime=audio%2Fmp4"));
+    }
+
+    #[test]
+    fn audio_selection_probes_past_first_five_candidates() {
+        let mut audios = Vec::new();
+        for i in 0..7 {
+            audios.push(extractor::AudioOption {
+                url: format!("https://example.com/a{i}?mime=audio%2Fmp4"),
+                bitrate: Some(160 - i),
+                track_name: None,
+                locale: None,
+                track_type: Some("ORIGINAL".into()),
+            });
+        }
+        let s = mk_stream(
+            vec![extractor::StreamOption {
+                url: "https://example.com/v?mime=video%2Fmp4".into(),
+                resolution: Some("1080p".into()),
+                is_video_only: Some(true),
+            }],
+            audios,
+        );
+        let (_v, a) =
+            select_stream_urls_with_probe(s, QualityPref::Best, None, |u| u.contains("a6") || u.contains("/v?"))
+                .unwrap();
+        assert_eq!(a.as_deref(), Some("https://example.com/a6?mime=audio%2Fmp4"));
+    }
+
+    #[test]
+    fn falls_back_to_muxed_video_when_all_audio_streams_fail_probe() {
+        let s = mk_stream(
+            vec![
+                extractor::StreamOption {
+                    url: "https://example.com/vo1080?mime=video%2Fmp4".into(),
+                    resolution: Some("1080p".into()),
+                    is_video_only: Some(true),
+                },
+                extractor::StreamOption {
+                    url: "https://example.com/muxed720?mime=video%2Fmp4".into(),
+                    resolution: Some("720p".into()),
+                    is_video_only: Some(false),
+                },
+            ],
+            vec![extractor::AudioOption {
+                url: "https://example.com/dead_audio?mime=audio%2Fmp4".into(),
+                bitrate: Some(128),
+                track_name: None,
+                locale: None,
+                track_type: Some("ORIGINAL".into()),
+            }],
+        );
+        let (v, a) =
+            select_stream_urls_with_probe(s, QualityPref::Best, None, |u| !u.contains("dead_audio"))
+                .unwrap();
+        assert_eq!(v, "https://example.com/muxed720?mime=video%2Fmp4");
+        assert!(a.is_none());
+    }
 }

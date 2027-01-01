@@ -9,8 +9,10 @@ import org.schabi.newpipe.extractor.ServiceList;
 import org.schabi.newpipe.extractor.StreamingService;
 import org.schabi.newpipe.extractor.channel.ChannelInfo;
 import org.schabi.newpipe.extractor.channel.ChannelInfoItem;
+import org.schabi.newpipe.extractor.channel.tabs.ChannelTabInfo;
 import org.schabi.newpipe.extractor.comments.CommentsInfo;
 import org.schabi.newpipe.extractor.kiosk.KioskInfo;
+import org.schabi.newpipe.extractor.linkhandler.ListLinkHandler;
 import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem;
 import org.schabi.newpipe.extractor.search.SearchInfo;
 import org.schabi.newpipe.extractor.stream.AudioStream;
@@ -22,6 +24,7 @@ import org.schabi.newpipe.extractor.stream.VideoStream;
 
 import javax.xml.parsers.DocumentBuilderFactory;
 import java.io.ByteArrayInputStream;
+import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -55,13 +58,25 @@ public class Main {
 
     public static void main(String[] args) {
         System.setOut(new PrintStream(System.out, true, StandardCharsets.UTF_8));
+        if (args.length == 1 && "--stdin-json".equals(args[0])) {
+            try (InputStreamReader reader = new InputStreamReader(System.in, StandardCharsets.UTF_8)) {
+                String[] parsed = GSON.fromJson(reader, String[].class);
+                args = parsed != null ? parsed : new String[0];
+            } catch (Exception e) {
+                printError("Invalid --stdin-json payload: " + e.getMessage());
+                System.exit(1);
+            }
+        }
         if (args.length == 0) {
-            printError("Usage: sidecar <ping|search|trending|stream|channel|feed|comments> [arg]");
+            printError("Usage: sidecar <ping|search|trending|stream|channel|feed|comments> [arg] | --stdin-json");
             System.exit(1);
         }
 
-        String command = args[0];
         try {
+            String command = args[0];
+            if (command == null || command.isBlank()) {
+                throw new IllegalArgumentException("Missing command");
+            }
             NewPipe.init(new OkHttpDownloader());
             StreamingService youtube = ServiceList.YouTube;
 
@@ -197,7 +212,7 @@ public class Main {
                                 int m = Integer.parseInt(tm.group(2));
                                 int s = Integer.parseInt(tm.group(3));
                                 String title = tm.group(4).trim();
-                                if (!title.isEmpty()) {
+                                if (m < 60 && s < 60 && !title.isEmpty()) {
                                     Map<String, Object> cm = new HashMap<>();
                                     cm.put("title", title);
                                     cm.put("startSeconds", h * 3600 + m * 60 + s);
@@ -207,6 +222,8 @@ public class Main {
                         }
                         if (chapters.size() < 2) {
                             chapters.clear();
+                        } else {
+                            chapters.sort(java.util.Comparator.comparingInt(c -> ((Number) c.get("startSeconds")).intValue()));
                         }
                     }
 
@@ -230,18 +247,64 @@ public class Main {
                 case "channel" -> {
                     if (args.length < 2) throw new IllegalArgumentException("Missing channel URL");
                     ChannelInfo info = ChannelInfo.getInfo(youtube, args[1]);
+                    String chUrl = info.getUrl() != null ? info.getUrl() : args[1];
+                    String chName = info.getName() != null ? info.getName() : "";
+
                     List<Map<String, Object>> videos = new ArrayList<>();
-                    try {
-                        String cid = extractChannelId(info.getUrl(), youtube);
-                        videos = fetchRssFeed(cid, info.getUrl());
-                    } catch (Exception ignored) {}
+                    List<Map<String, Object>> shorts = new ArrayList<>();
+                    ListLinkHandler videosTab = null;
+                    ListLinkHandler shortsTab = null;
+                    if (info.getTabs() != null) {
+                        for (ListLinkHandler tab : info.getTabs()) {
+                            List<String> filters = tab.getContentFilters();
+                            if (filters == null) continue;
+                            for (String f : filters) {
+                                String fl = f != null ? f.toLowerCase() : "";
+                                if (videosTab == null && fl.equals("videos")) {
+                                    videosTab = tab;
+                                } else if (shortsTab == null && fl.equals("shorts")) {
+                                    shortsTab = tab;
+                                }
+                            }
+                        }
+                    }
+                    if (videosTab != null) {
+                        try {
+                            ChannelTabInfo tabInfo = ChannelTabInfo.getInfo(youtube, videosTab);
+                            for (InfoItem item : tabInfo.getRelatedItems()) {
+                                if (item instanceof StreamInfoItem s) {
+                                    videos.add(channelStreamToMap(s, chUrl, chName, s.isShortFormContent()));
+                                }
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    if (shortsTab != null) {
+                        try {
+                            ChannelTabInfo tabInfo = ChannelTabInfo.getInfo(youtube, shortsTab);
+                            for (InfoItem item : tabInfo.getRelatedItems()) {
+                                if (item instanceof StreamInfoItem s) {
+                                    shorts.add(channelStreamToMap(s, chUrl, chName, true));
+                                }
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    if (videos.isEmpty()) {
+                        try {
+                            Matcher m = CHANNEL_ID_PATTERN.matcher(chUrl);
+                            if (m.find()) {
+                                videos = fetchRssFeed(m.group(1), chUrl);
+                            }
+                        } catch (Exception ignored) {}
+                    }
+
                     Map<String, Object> out = new HashMap<>();
                     out.put("ok", true);
                     out.put("name", info.getName());
-                    out.put("url", info.getUrl());
+                    out.put("url", chUrl);
                     out.put("subscriberCount", info.getSubscriberCount());
                     out.put("description", info.getDescription() != null ? info.getDescription() : "");
                     out.put("videos", videos);
+                    out.put("shorts", shorts);
                     System.out.println(GSON.toJson(out));
                 }
                 case "feed" -> {
@@ -285,6 +348,29 @@ public class Main {
         m.put("uploaderUrl", s.getUploaderUrl());
         m.put("duration", s.getDuration());
         m.put("viewCount", s.getViewCount());
+        m.put("isShort", s.isShortFormContent());
+        return m;
+    }
+
+    private static Map<String, Object> channelStreamToMap(StreamInfoItem s, String channelUrl, String channelName, boolean forceShort) {
+        Map<String, Object> m = new HashMap<>();
+        String url = s.getUrl() != null ? s.getUrl() : "";
+        boolean isShort = forceShort || s.isShortFormContent() || url.contains("/shorts/");
+        m.put("url", url);
+        m.put("channelUrl", channelUrl);
+        m.put("title", s.getName() != null ? s.getName() : "");
+        m.put("uploader", s.getUploaderName() != null && !s.getUploaderName().isEmpty() ? s.getUploaderName() : channelName);
+        m.put("duration", Math.max(0L, s.getDuration()));
+        m.put("viewCount", Math.max(0L, s.getViewCount()));
+        long publishedAt = 0L;
+        try {
+            if (s.getUploadDate() != null && s.getUploadDate().offsetDateTime() != null) {
+                publishedAt = s.getUploadDate().offsetDateTime().toEpochSecond();
+            }
+        } catch (Exception ignored) {}
+        m.put("publishedAt", publishedAt);
+        m.put("uploadDateText", s.getTextualUploadDate() != null ? s.getTextualUploadDate() : "");
+        m.put("isShort", isShort);
         return m;
     }
 
@@ -303,15 +389,20 @@ public class Main {
     }
 
     private static String extractChannelId(String channelUrl, StreamingService youtube) throws Exception {
+        if (channelUrl == null || channelUrl.isBlank()) {
+            throw new IllegalArgumentException("Empty channel URL");
+        }
         Matcher m = CHANNEL_ID_PATTERN.matcher(channelUrl);
         if (m.find()) {
             return m.group(1);
         }
         ChannelInfo info = ChannelInfo.getInfo(youtube, channelUrl);
         String resolvedUrl = info.getUrl();
-        Matcher rm = CHANNEL_ID_PATTERN.matcher(resolvedUrl);
-        if (rm.find()) {
-            return rm.group(1);
+        if (resolvedUrl != null) {
+            Matcher rm = CHANNEL_ID_PATTERN.matcher(resolvedUrl);
+            if (rm.find()) {
+                return rm.group(1);
+            }
         }
         throw new IllegalStateException("Could not resolve channel ID for " + channelUrl);
     }
@@ -356,12 +447,24 @@ public class Main {
                     } catch (Exception ignored) {}
                 }
                 if (!videoId.isEmpty()) {
+                    boolean isShort = false;
+                    NodeList links = el.getElementsByTagName("link");
+                    for (int li = 0; li < links.getLength(); li++) {
+                        Element linkEl = (Element) links.item(li);
+                        String href = linkEl.getAttribute("href");
+                        if (href != null && href.contains("/shorts/")) {
+                            isShort = true;
+                            break;
+                        }
+                    }
                     Map<String, Object> item = new HashMap<>();
                     item.put("url", "https://www.youtube.com/watch?v=" + videoId);
                     item.put("channelUrl", channelUrl);
                     item.put("title", title);
                     item.put("uploader", author);
+                    item.put("duration", 0L);
                     item.put("publishedAt", publishedAt);
+                    item.put("isShort", isShort);
                     items.add(item);
                 }
             }
@@ -378,6 +481,7 @@ public class Main {
     }
 
     private static void printError(String message) {
-        System.out.println(GSON.toJson(Map.of("ok", false, "error", message)));
+        String safe = message != null ? message : "Unknown error";
+        System.out.println(GSON.toJson(Map.of("ok", false, "error", safe)));
     }
 }

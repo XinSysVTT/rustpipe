@@ -68,6 +68,7 @@ pub fn play_in_mpv(
     subtitle_url: Option<&str>,
     audio_only: bool,
     wid: Option<isize>,
+    ipc_pipe: Option<&str>,
     start_seconds: i64,
     volume: f32,
     muted: bool,
@@ -84,8 +85,10 @@ pub fn play_in_mpv(
         .arg("--hr-seek=no")
         .arg("--osd-level=1")
         .arg(format!("--volume={:.0}", volume.clamp(0.0, 130.0)))
-        .arg(format!("--force-media-title={title}"))
-        .arg("--input-ipc-server=\\\\.\\pipe\\rustpipe-mpv");
+        .arg(format!("--force-media-title={title}"));
+    if let Some(pipe) = ipc_pipe {
+        cmd.arg(format!("--input-ipc-server={pipe}"));
+    }
     if muted {
         cmd.arg("--mute=yes");
     }

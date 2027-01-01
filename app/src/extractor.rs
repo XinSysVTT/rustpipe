@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -19,6 +20,8 @@ pub struct SearchItem {
     #[serde(rename = "uploaderUrl")]
     pub uploader_url: Option<String>,
     pub duration: Option<i64>,
+    #[serde(default, rename = "isShort")]
+    pub is_short: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -35,8 +38,16 @@ pub struct FeedEntry {
     pub channel_url: String,
     pub title: String,
     pub uploader: String,
+    #[serde(default)]
+    pub duration: i64,
+    #[serde(default, rename = "viewCount")]
+    pub view_count: i64,
     #[serde(rename = "publishedAt")]
     pub published_at: i64,
+    #[serde(default, rename = "uploadDateText")]
+    pub upload_date_text: Option<String>,
+    #[serde(default, rename = "isShort")]
+    pub is_short: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,6 +66,8 @@ pub struct ChannelResponse {
     pub subscriber_count: Option<i64>,
     pub description: Option<String>,
     pub videos: Option<Vec<FeedEntry>>,
+    #[serde(default)]
+    pub shorts: Option<Vec<FeedEntry>>,
     pub error: Option<String>,
 }
 
@@ -237,17 +250,59 @@ impl NewPipeSidecar {
         cmd.arg("-Dfile.encoding=UTF-8")
             .arg("-jar")
             .arg(&self.jar_path)
-            .args(args);
+            .arg("--stdin-json")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
-        let output = cmd.output().with_context(|| {
-                format!(
-                    "Failed to run NewPipeExtractor sidecar ('{} -jar {}').",
-                    self.java_path.display(),
-                    self.jar_path.display()
-                )
-            })?;
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "Failed to run NewPipeExtractor sidecar ('{} -jar {}').",
+                self.java_path.display(),
+                self.jar_path.display()
+            )
+        })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let payload = match serde_json::to_vec(args) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e.into());
+                }
+            };
+            if let Err(e) = stdin.write_all(&payload) {
+                drop(stdin);
+                let _ = child.kill();
+                let out = child.wait_with_output().ok();
+                let stderr = out
+                    .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+                    .unwrap_or_default();
+                bail!("Failed to write UTF-8 command payload to sidecar stdin ({e}). stderr: {stderr}");
+            }
+        }
+        let output = child.wait_with_output().with_context(|| {
+            format!(
+                "Failed waiting on NewPipeExtractor sidecar ('{} -jar {}').",
+                self.java_path.display(),
+                self.jar_path.display()
+            )
+        })?;
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !output.status.success() {
+            let is_structured_error = serde_json::from_str::<serde_json::Value>(&stdout)
+                .ok()
+                .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+                == Some(false);
+            if !is_structured_error {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                bail!(
+                    "Sidecar exited with status {}. stderr: {stderr}",
+                    output.status
+                );
+            }
+        }
         if stdout.is_empty() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!("Sidecar produced no output. stderr: {stderr}");

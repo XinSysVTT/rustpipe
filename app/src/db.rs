@@ -20,6 +20,7 @@ pub struct FeedItem {
     pub progress_seconds: i64,
     pub duration: i64,
     pub published_at: i64,
+    pub is_short: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -67,7 +68,8 @@ impl Database {
                 duration INTEGER NOT NULL DEFAULT 0,
                 watched INTEGER NOT NULL DEFAULT 0,
                 progress_seconds INTEGER NOT NULL DEFAULT 0,
-                published_at INTEGER NOT NULL DEFAULT 0
+                published_at INTEGER NOT NULL DEFAULT 0,
+                is_short INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS playback_progress (
                 url TEXT PRIMARY KEY,
@@ -93,6 +95,11 @@ impl Database {
                 watched_at INTEGER NOT NULL
             );",
         )?;
+        // Seamless migration for existing DBs created before `is_short` column existed
+        let _ = conn.execute(
+            "ALTER TABLE feed_items ADD COLUMN is_short INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self { conn })
     }
 
@@ -153,9 +160,14 @@ impl Database {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT INTO feed_items (url, channel_url, title, uploader, published_at, watched)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0)
-                 ON CONFLICT(url) DO UPDATE SET title = excluded.title, uploader = excluded.uploader, published_at = excluded.published_at",
+                "INSERT INTO feed_items (url, channel_url, title, uploader, duration, published_at, watched, is_short)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+                 ON CONFLICT(url) DO UPDATE SET
+                    title = excluded.title,
+                    uploader = excluded.uploader,
+                    duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE feed_items.duration END,
+                    published_at = excluded.published_at,
+                    is_short = CASE WHEN excluded.is_short != 0 THEN 1 ELSE feed_items.is_short END",
             )?;
             for item in items {
                 stmt.execute(params![
@@ -163,7 +175,9 @@ impl Database {
                     item.channel_url,
                     item.title,
                     item.uploader,
-                    item.published_at
+                    item.duration,
+                    item.published_at,
+                    if item.is_short { 1 } else { 0 }
                 ])?;
             }
         }
@@ -171,12 +185,18 @@ impl Database {
         Ok(())
     }
 
-    pub fn list_feed(&self, hide_watched: bool, group_filter: Option<&str>) -> Result<Vec<FeedItem>> {
+    pub fn list_feed(
+        &self,
+        hide_watched: bool,
+        hide_shorts: bool,
+        group_filter: Option<&str>,
+    ) -> Result<Vec<FeedItem>> {
         let mut sql = String::from(
             "SELECT f.url, f.channel_url, f.title, f.uploader, f.watched,
                     COALESCE(p.progress_seconds, f.progress_seconds, 0),
                     COALESCE(p.duration_seconds, f.duration, 0),
-                    f.published_at
+                    f.published_at,
+                    COALESCE(f.is_short, 0)
              FROM feed_items f
              LEFT JOIN playback_progress p ON p.url = f.url
              LEFT JOIN subscriptions s ON s.url = f.channel_url
@@ -184,6 +204,9 @@ impl Database {
         );
         if hide_watched {
             sql.push_str(" AND f.watched = 0");
+        }
+        if hide_shorts {
+            sql.push_str(" AND COALESCE(f.is_short, 0) = 0");
         }
         if group_filter.is_some() {
             sql.push_str(" AND s.group_name = ?1");
@@ -193,6 +216,7 @@ impl Database {
         let mut stmt = self.conn.prepare(&sql)?;
         let mapper = |row: &rusqlite::Row| {
             let watched_int: i32 = row.get(4)?;
+            let is_short_int: i32 = row.get(8)?;
             Ok(FeedItem {
                 url: row.get(0)?,
                 channel_url: row.get(1)?,
@@ -202,6 +226,7 @@ impl Database {
                 progress_seconds: row.get(5)?,
                 duration: row.get(6)?,
                 published_at: row.get(7)?,
+                is_short: is_short_int != 0,
             })
         };
         if let Some(g) = group_filter {
@@ -211,6 +236,70 @@ impl Database {
             let rows = stmt.query_map([], mapper)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         }
+    }
+
+    pub fn list_watched_urls(&self) -> Result<std::collections::HashSet<String>> {
+        let mut set = std::collections::HashSet::new();
+        {
+            let mut stmt = self.conn.prepare("SELECT url FROM feed_items WHERE watched = 1")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for u in rows.flatten() {
+                set.insert(u);
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare("SELECT stream_url FROM history")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for u in rows.flatten() {
+                set.insert(u);
+            }
+        }
+        Ok(set)
+    }
+
+    pub fn list_progress_map(&self) -> Result<std::collections::HashMap<String, (i64, i64)>> {
+        let mut map = std::collections::HashMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT url, progress_seconds, duration_seconds FROM playback_progress")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows.flatten() {
+            map.insert(row.0, (row.1, row.2));
+        }
+        Ok(map)
+    }
+
+    pub fn toggle_watched_any(
+        &self,
+        url: &str,
+        title: &str,
+        uploader: &str,
+        watched: bool,
+    ) -> Result<()> {
+        self.set_feed_watched(url, watched)?;
+        if watched {
+            let exists: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM history WHERE stream_url = ?1",
+                    params![url],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if exists == 0 {
+                self.add_history(url, title, uploader)?;
+            }
+        } else {
+            self.conn
+                .execute("DELETE FROM history WHERE stream_url = ?1", params![url])?;
+        }
+        Ok(())
     }
 
     pub fn save_progress(&self, url: &str, progress_secs: i64, duration_secs: i64) -> Result<()> {
@@ -356,14 +445,60 @@ impl Database {
         Ok(())
     }
 
-    /// Creates a consistent single-file SQLite backup even while WAL mode is active.
+    /// Creates a consistent single-file SQLite backup even while WAL mode is active,
+    /// without destroying an existing backup if `VACUUM INTO` or `rename` fails.
     pub fn backup_to(&self, dest: &std::path::Path) -> Result<()> {
-        if dest.exists() {
-            let _ = std::fs::remove_file(dest);
-        }
+        let mut tmp_os = dest.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp_os);
+        let mut old_os = dest.as_os_str().to_os_string();
+        old_os.push(".old");
+        let old = std::path::PathBuf::from(old_os);
+        let _ = std::fs::remove_file(&tmp);
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        self.conn
-            .execute("VACUUM INTO ?1", params![dest.to_string_lossy().as_ref()])?;
+        if let Err(e) = self
+            .conn
+            .execute("VACUUM INTO ?1", params![tmp.to_string_lossy().as_ref()])
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if dest.exists() {
+            let _ = std::fs::remove_file(&old);
+            std::fs::rename(dest, &old)?;
+            if let Err(e) = std::fs::rename(&tmp, dest) {
+                let _ = std::fs::rename(&old, dest);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            let _ = std::fs::remove_file(&old);
+        } else if let Err(e) = std::fs::rename(&tmp, dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Validates that a file is a readable SQLite database with RustPipe's core schema.
+    pub fn validate_backup(path: &std::path::Path) -> Result<()> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if integrity != "ok" {
+            anyhow::bail!("Backup integrity check failed: {integrity}");
+        }
+        for table in ["subscriptions", "feed_items", "playlists", "history"] {
+            let exists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                params![table],
+                |r| r.get(0),
+            )?;
+            if exists == 0 {
+                anyhow::bail!("Backup is missing required table '{table}'");
+            }
+        }
         Ok(())
     }
 }
@@ -402,6 +537,7 @@ mod tests {
                 progress_seconds: 0,
                 duration: 0,
                 published_at: 200,
+                is_short: false,
             },
             FeedItem {
                 url: "https://www.youtube.com/watch?v=vid22222222".into(),
@@ -412,12 +548,14 @@ mod tests {
                 progress_seconds: 0,
                 duration: 0,
                 published_at: 100,
+                is_short: true,
             },
         ])
         .unwrap();
 
-        assert_eq!(db.list_feed(false, None).unwrap().len(), 2);
-        assert_eq!(db.list_feed(false, Some("Tech")).unwrap().len(), 1);
+        assert_eq!(db.list_feed(false, false, None).unwrap().len(), 2);
+        assert_eq!(db.list_feed(false, true, None).unwrap().len(), 1);
+        assert_eq!(db.list_feed(false, false, Some("Tech")).unwrap().len(), 1);
 
         db.save_progress("https://www.youtube.com/watch?v=vid11111111", 42, 600)
             .unwrap();
@@ -428,10 +566,15 @@ mod tests {
 
         db.set_feed_watched("https://www.youtube.com/watch?v=vid11111111", true)
             .unwrap();
-        assert_eq!(db.list_feed(true, None).unwrap().len(), 1);
+        assert_eq!(db.list_feed(true, false, None).unwrap().len(), 1);
+
+        db.toggle_watched_any("https://www.youtube.com/watch?v=vid99999999", "Chan Video", "Chan", true).unwrap();
+        assert!(db.list_watched_urls().unwrap().contains("https://www.youtube.com/watch?v=vid99999999"));
+        db.toggle_watched_any("https://www.youtube.com/watch?v=vid99999999", "Chan Video", "Chan", false).unwrap();
+        assert!(!db.list_watched_urls().unwrap().contains("https://www.youtube.com/watch?v=vid99999999"));
 
         db.mark_all_feed_watched(Some("Gaming")).unwrap();
-        assert_eq!(db.list_feed(true, None).unwrap().len(), 0);
+        assert_eq!(db.list_feed(true, false, None).unwrap().len(), 0);
     }
 
     #[test]

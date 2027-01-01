@@ -16,8 +16,9 @@ struct RawSegment {
 
 /// Fetches SponsorBlock skip segments for a YouTube video ID.
 pub fn fetch_segments(video_id: &str) -> Vec<SponsorSegment> {
+    let categories = "%5B%22sponsor%22,%22selfpromo%22,%22interaction%22,%22intro%22,%22outro%22%5D";
     let url = format!(
-        "https://sponsor.ajay.app/api/skipSegments?videoID={video_id}&categories=[\"sponsor\",\"selfpromo\",\"interaction\",\"intro\",\"outro\"]"
+        "https://sponsor.ajay.app/api/skipSegments?videoID={video_id}&categories={categories}"
     );
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(6))
@@ -33,6 +34,11 @@ pub fn fetch_segments(video_id: &str) -> Vec<SponsorSegment> {
     };
     parsed
         .into_iter()
+        .filter(|r| {
+            let s = r.segment[0];
+            let e = r.segment[1];
+            s.is_finite() && e.is_finite() && s >= 0.0 && e > s
+        })
         .map(|r| SponsorSegment {
             start: r.segment[0],
             end: r.segment[1],
