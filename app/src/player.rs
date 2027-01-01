@@ -41,6 +41,8 @@ pub fn play_in_mpv(
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.arg("--ytdl=no")
+        .arg("--network-timeout=15")
+        .arg("--demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
         .arg(format!("--force-media-title={title}"))
         .arg("--input-ipc-server=\\\\.\\pipe\\rustpipe-mpv");
     if start_seconds > 5 {
@@ -48,6 +50,7 @@ pub fn play_in_mpv(
     }
     if let Some(hwnd) = wid {
         cmd.arg(format!("--wid={hwnd}"))
+            .arg("--idle=no")
             .arg("--keep-open=yes")
             .arg("--osc=yes");
     }
