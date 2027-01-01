@@ -1,10 +1,19 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
+static ACTIVE_PIPE_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_active_gen(gen: u64) -> String {
+    ACTIVE_PIPE_GEN.store(gen, Ordering::Relaxed);
+    format!(r"\\.\pipe\rustpipe-mpv-{}-{gen}", std::process::id())
+}
+
 pub fn embedded_pipe_path() -> String {
-    format!(r"\\.\pipe\rustpipe-mpv-{}", std::process::id())
+    let gen = ACTIVE_PIPE_GEN.load(Ordering::Relaxed);
+    format!(r"\\.\pipe\rustpipe-mpv-{}-{gen}", std::process::id())
 }
 
 static IPC_LOCK: Mutex<()> = Mutex::new(());
@@ -170,4 +179,26 @@ pub fn set_speed(speed: f32) {
 
 pub fn toggle_subtitles() {
     send_single_command(r#"{"command":["cycle","sub-visibility"]}"#);
+}
+
+pub fn set_buffering_overlay(percent: i64, frame: usize) {
+    const DOTS: [&str; 4] = ["●  ○  ○", "○  ●  ○", "○  ○  ●", "○  ●  ○"];
+    let dots = DOTS[frame % DOTS.len()];
+    let pct = percent.clamp(0, 100);
+    let ass = format!(
+        r"{{\an5\fnSegoe UI\fs34\b1\bord3\shad1\c&H2020CD&\3c&H000000&}}{dots}\N{{\fs24\c&HFFFFFF&\3c&H000000&}}Buffering {pct}%"
+    );
+    let payload = serde_json::json!({
+        "command": {
+            "name": "osd-overlay",
+            "id": 1,
+            "format": "ass-events",
+            "data": ass
+        }
+    });
+    send_single_command(&payload.to_string());
+}
+
+pub fn clear_buffering_overlay() {
+    send_single_command(r#"{"command":{"name":"osd-overlay","id":1,"format":"none","data":""}}"#);
 }

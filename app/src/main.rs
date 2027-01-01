@@ -12,6 +12,7 @@ mod player;
 mod rss;
 mod settings;
 mod sponsorblock;
+mod stream_proxy;
 mod thumbnails;
 mod updater;
 
@@ -256,6 +257,7 @@ struct NewPipeApp {
 
     // Embedded in-window mpv host, process, pop-out processes, and IPC poller stop flag
     embed_host: Option<EmbeddedHost>,
+    stream_proxy: Option<stream_proxy::StreamProxy>,
     last_player_bounds: Option<(i32, i32, i32, i32)>,
     active_mpv: Option<Child>,
     popout_mpvs: Vec<Child>,
@@ -382,6 +384,7 @@ impl NewPipeApp {
             dur_req_tx,
             dur_requested: HashSet::new(),
             embed_host: None,
+            stream_proxy: stream_proxy::StreamProxy::start(),
             last_player_bounds: None,
             active_mpv: None,
             popout_mpvs: Vec::new(),
@@ -580,10 +583,13 @@ impl NewPipeApp {
             };
 
             let mut skipped_indices: HashSet<usize> = HashSet::new();
+            let mut was_buffering = false;
+            let mut spin_frame: usize = 0;
             // Give mpv a moment to bind its named pipe
             thread::sleep(Duration::from_millis(1200));
 
             while !stop.load(Ordering::Relaxed) {
+                let mut sleep_ms = 500_u64;
                 if let Some(st) = mpv_ipc::get_playback_state() {
                     if stop.load(Ordering::Relaxed) {
                         break;
@@ -601,6 +607,18 @@ impl NewPipeApp {
                         muted: st.muted,
                         cache_end: st.cache_end,
                     });
+
+                    if !stop.load(Ordering::Relaxed) {
+                        if st.buffering {
+                            mpv_ipc::set_buffering_overlay(st.buffer_percent, spin_frame);
+                            spin_frame = spin_frame.wrapping_add(1);
+                            was_buffering = true;
+                            sleep_ms = 300;
+                        } else if was_buffering {
+                            mpv_ipc::clear_buffering_overlay();
+                            was_buffering = false;
+                        }
+                    }
 
                     if sb_enabled && !stop.load(Ordering::Relaxed) {
                         for (idx, seg) in segments.iter().enumerate() {
@@ -626,7 +644,7 @@ impl NewPipeApp {
                         }
                     }
                 }
-                thread::sleep(Duration::from_millis(500));
+                thread::sleep(Duration::from_millis(sleep_ms));
             }
         });
     }
@@ -896,16 +914,27 @@ impl NewPipeApp {
                                     host.set_bounds(x, y, w, h);
                                 }
                             }
+                            let active_gen = self.play_gen;
                             let ipc_pipe = if embed && wid.is_some() {
-                                Some(mpv_ipc::embedded_pipe_path())
+                                Some(mpv_ipc::set_active_gen(active_gen))
                             } else {
                                 None
                             };
-                            let active_gen = self.play_gen;
+                            let play_video_url = self
+                                .stream_proxy
+                                .as_ref()
+                                .map(|p| p.wrap_url(&video_url))
+                                .unwrap_or_else(|| video_url.clone());
+                            let play_audio_url = audio_url.as_ref().map(|a| {
+                                self.stream_proxy
+                                    .as_ref()
+                                    .map(|p| p.wrap_url(a))
+                                    .unwrap_or_else(|| a.clone())
+                            });
                             match player::play_in_mpv(
                                 &title,
-                                &video_url,
-                                audio_url.as_deref(),
+                                &play_video_url,
+                                play_audio_url.as_deref(),
                                 subtitle_url.as_deref(),
                                 audio_only,
                                 wid,
@@ -2873,7 +2902,40 @@ impl NewPipeApp {
                     } else {
                         let thumb_resp = paint_thumbnail(ui, player_size, tex, &dur, 0.0);
                         player_rect_opt = Some(thumb_resp.rect);
-                        if thumb_resp.clicked() && !busy {
+                        if self.play_in_flight.is_some() {
+                            let r = thumb_resp.rect;
+                            let painter = ui.painter();
+                            painter.rect_filled(
+                                r,
+                                egui::Rounding::ZERO,
+                                egui::Color32::from_black_alpha(150),
+                            );
+                            let center = r.center() - egui::vec2(0.0, 12.0);
+                            let t = ctx.input(|i| i.time) as f32;
+                            let radius = 20.0_f32;
+                            let start_angle = t * 5.0;
+                            let arc_len = std::f32::consts::PI * 1.4;
+                            let segs = 24usize;
+                            let pts: Vec<egui::Pos2> = (0..=segs)
+                                .map(|i| {
+                                    let frac = i as f32 / segs as f32;
+                                    let ang = start_angle + frac * arc_len;
+                                    center + egui::vec2(ang.cos() * radius, ang.sin() * radius)
+                                })
+                                .collect();
+                            painter.add(egui::Shape::line(
+                                pts,
+                                egui::Stroke::new(3.5_f32, NEWPIPE_RED),
+                            ));
+                            painter.text(
+                                r.center() + egui::vec2(0.0, 22.0),
+                                egui::Align2::CENTER_CENTER,
+                                "Loading video...",
+                                egui::FontId::proportional(14.0),
+                                egui::Color32::WHITE,
+                            );
+                            ctx.request_repaint();
+                        } else if thumb_resp.clicked() && !busy {
                             do_play = Some((false, true, false));
                         }
                     }
