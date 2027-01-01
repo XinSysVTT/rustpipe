@@ -72,6 +72,7 @@ pub fn play_in_mpv(
     start_seconds: i64,
     volume: f32,
     muted: bool,
+    audio_delay_ms: i32,
 ) -> Result<Child> {
     let mpv = locate_mpv();
     let mut cmd = Command::new(&mpv);
@@ -84,10 +85,16 @@ pub fn play_in_mpv(
         .arg("--demuxer-readahead-secs=600")
         .arg("--demuxer-max-bytes=256MiB")
         .arg("--demuxer-max-back-bytes=128MiB")
-        .arg("--hr-seek=no")
+        .arg("--hr-seek=yes")
+        .arg("--initial-audio-sync=yes")
+        .arg("--audio-buffer=0.05")
         .arg("--osd-level=1")
         .arg(format!("--volume={:.0}", volume.clamp(0.0, 130.0)))
         .arg(format!("--force-media-title={title}"));
+    if audio_delay_ms != 0 {
+        let secs = (audio_delay_ms.clamp(-2000, 2000) as f64) / 1000.0;
+        cmd.arg(format!("--audio-delay={secs:.3}"));
+    }
     if let Some(pipe) = ipc_pipe {
         cmd.arg(format!("--input-ipc-server={pipe}"));
     }

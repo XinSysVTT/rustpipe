@@ -177,6 +177,12 @@ pub fn set_speed(speed: f32) {
     send_single_command(&cmd);
 }
 
+pub fn set_audio_delay(seconds: f64) {
+    let s = seconds.clamp(-2.0, 2.0);
+    let cmd = format!(r#"{{"command":["set_property","audio-delay",{s:.3}]}}"#);
+    send_single_command(&cmd);
+}
+
 pub fn toggle_subtitles() {
     send_single_command(r#"{"command":["cycle","sub-visibility"]}"#);
 }

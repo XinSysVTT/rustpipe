@@ -942,6 +942,7 @@ impl NewPipeApp {
                                 resume_seconds,
                                 self.player_volume,
                                 self.player_muted,
+                                self.settings.audio_delay_ms,
                             ) {
                                 Ok(child) => {
                                     if embed && wid.is_some() {
@@ -3438,6 +3439,39 @@ impl NewPipeApp {
                                     }
                                 }
                             });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Audio sync:")
+                            .on_hover_text("Negative plays audio earlier; positive delays audio");
+                        let mut changed_delay = false;
+                        if ui.small_button("−50ms").clicked() {
+                            self.settings.audio_delay_ms =
+                                (self.settings.audio_delay_ms - 50).clamp(-2000, 2000);
+                            changed_delay = true;
+                        }
+                        let lbl = if self.settings.audio_delay_ms > 0 {
+                            format!("+{} ms", self.settings.audio_delay_ms)
+                        } else {
+                            format!("{} ms", self.settings.audio_delay_ms)
+                        };
+                        ui.label(egui::RichText::new(lbl).monospace().size(12.0));
+                        if ui.small_button("+50ms").clicked() {
+                            self.settings.audio_delay_ms =
+                                (self.settings.audio_delay_ms + 50).clamp(-2000, 2000);
+                            changed_delay = true;
+                        }
+                        if self.settings.audio_delay_ms != 0 && ui.small_button("Reset").clicked() {
+                            self.settings.audio_delay_ms = 0;
+                            changed_delay = true;
+                        }
+                        if changed_delay {
+                            self.settings.save();
+                            if is_embedded_playing {
+                                let secs = self.settings.audio_delay_ms as f64 / 1000.0;
+                                thread::spawn(move || mpv_ipc::set_audio_delay(secs));
+                            }
+                        }
                     });
                     ui.add_space(6.0);
                     ui.label(

@@ -13,6 +13,7 @@ pub struct AppSettings {
     pub sponsorblock_enabled: bool,
     pub check_updates_on_startup: bool,
     pub default_volume: f32,
+    pub audio_delay_ms: i32,
 }
 
 impl Default for AppSettings {
@@ -27,6 +28,7 @@ impl Default for AppSettings {
             sponsorblock_enabled: true,
             check_updates_on_startup: false,
             default_volume: 100.0,
+            audio_delay_ms: 0,
         }
     }
 }
@@ -44,6 +46,7 @@ impl AppSettings {
         }
         s.default_volume = s.default_volume.clamp(0.0, 100.0);
         s.auto_refresh_interval_mins = s.auto_refresh_interval_mins.min(1440);
+        s.audio_delay_ms = s.audio_delay_ms.clamp(-2000, 2000);
         s
     }
 
