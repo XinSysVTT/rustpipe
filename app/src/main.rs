@@ -1454,17 +1454,25 @@ fn progress_fraction(watched: bool, progress_secs: i64, duration_secs: i64) -> f
     }
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum CardClick {
+    None,
+    OpenVideo,
+    OpenChannel,
+}
+
 fn render_grid_card(
     ui: &mut egui::Ui,
     card_w: f32,
     tex_id: Option<egui::TextureId>,
     title: &str,
-    subtitle: &str,
+    channel: &str,
+    meta: &str,
     duration: &str,
     watched_frac: f32,
     extra_actions: impl FnOnce(&mut egui::Ui),
-) -> bool {
-    let mut clicked = false;
+) -> CardClick {
+    let mut click = CardClick::None;
     let thumb_w = (card_w - 16.0).max(160.0);
     let thumb_h = thumb_w * 9.0 / 16.0;
 
@@ -1484,7 +1492,7 @@ fn render_grid_card(
                     watched_frac,
                 );
                 if thumb_resp.clicked() {
-                    clicked = true;
+                    click = CardClick::OpenVideo;
                 }
                 ui.add_space(6.0);
                 let title_color = if watched_frac >= 0.99 {
@@ -1510,16 +1518,37 @@ fn render_grid_card(
                             .on_hover_text(title)
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
                         if title_resp.clicked() {
-                            clicked = true;
+                            click = CardClick::OpenVideo;
                         }
                     },
                 );
                 ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(truncate_chars(subtitle, 38))
-                        .color(NP_TEXT_MUTED)
-                        .size(12.0),
-                );
+                ui.horizontal(|ui| {
+                    if !channel.is_empty() {
+                        let ch_resp = ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(truncate_chars(channel, 24))
+                                        .color(egui::Color32::from_rgb(0xCC, 0xCC, 0xCC))
+                                        .size(12.0),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Open channel page")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if ch_resp.clicked() {
+                            click = CardClick::OpenChannel;
+                        }
+                    }
+                    if !meta.is_empty() {
+                        let sep = if channel.is_empty() { "" } else { "• " };
+                        ui.label(
+                            egui::RichText::new(format!("{sep}{meta}"))
+                                .color(NP_TEXT_MUTED)
+                                .size(11.5),
+                        );
+                    }
+                });
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     extra_actions(ui);
@@ -1527,19 +1556,20 @@ fn render_grid_card(
             });
         });
 
-    clicked
+    click
 }
 
 fn render_list_row(
     ui: &mut egui::Ui,
     tex_id: Option<egui::TextureId>,
     title: &str,
-    subtitle: &str,
+    channel: &str,
+    meta: &str,
     duration: &str,
     watched_frac: f32,
     extra_actions: impl FnOnce(&mut egui::Ui),
-) -> bool {
-    let mut clicked = false;
+) -> CardClick {
+    let mut click = CardClick::None;
     let avail_w = ui.available_width();
     egui::Frame::none()
         .fill(NP_CARD)
@@ -1556,7 +1586,7 @@ fn render_list_row(
                     watched_frac,
                 );
                 if thumb_resp.clicked() {
-                    clicked = true;
+                    click = CardClick::OpenVideo;
                 }
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
@@ -1577,10 +1607,36 @@ fn render_list_row(
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     if title_resp.clicked() {
-                        clicked = true;
+                        click = CardClick::OpenVideo;
                     }
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(subtitle).color(NP_TEXT_MUTED).size(12.5));
+                    ui.horizontal(|ui| {
+                        if !channel.is_empty() {
+                            let ch_resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(channel)
+                                            .color(egui::Color32::from_rgb(0xCC, 0xCC, 0xCC))
+                                            .underline()
+                                            .size(12.5),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text("Open channel page")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if ch_resp.clicked() {
+                                click = CardClick::OpenChannel;
+                            }
+                        }
+                        if !meta.is_empty() {
+                            let sep = if channel.is_empty() { "" } else { "• " };
+                            ui.label(
+                                egui::RichText::new(format!("{sep}{meta}"))
+                                    .color(NP_TEXT_MUTED)
+                                    .size(12.5),
+                            );
+                        }
+                    });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         extra_actions(ui);
@@ -1589,7 +1645,7 @@ fn render_list_row(
             });
         });
     ui.add_space(6.0);
-    clicked
+    click
 }
 
 impl NewPipeApp {
@@ -1675,11 +1731,13 @@ impl NewPipeApp {
                                     card_w,
                                     tex,
                                     &v.title,
+                                    "",
                                     &rel,
                                     "",
                                     0.0,
                                     |_ui| {},
-                                ) {
+                                ) == CardClick::OpenVideo
+                                {
                                     open_vid = Some((v.url.clone(), v.title.clone()));
                                 }
                                 ui.add_space(4.0);
@@ -2355,7 +2413,9 @@ impl NewPipeApp {
                         let rtex = self.thumbs.get_or_request(&item.url);
                         let rdur = fmt_duration(item.duration);
                         let rup = item.uploader_name.as_deref().unwrap_or("");
-                        if render_list_row(ui, rtex, &item.name, rup, &rdur, 0.0, |_ui| {}) {
+                        if render_list_row(ui, rtex, &item.name, rup, "", &rdur, 0.0, |_ui| {})
+                            == CardClick::OpenVideo
+                        {
                             open_related = Some((item.url.clone(), item.name.clone()));
                         }
                     }
@@ -2770,6 +2830,7 @@ impl eframe::App for NewPipeApp {
                         ui.add_space(10.0);
 
                         let mut to_open = None;
+                        let mut to_open_ch = None;
                         let mut to_quick_play = None;
                         let mut toggle_watch = None;
                         let mut to_enqueue = None;
@@ -2795,22 +2856,18 @@ impl eframe::App for NewPipeApp {
                                             for item in chunk {
                                                 let tex = self.thumbs.get_or_request(&item.url);
                                                 let rel = fmt_relative_time(item.published_at);
-                                                let sub = if rel.is_empty() {
-                                                    item.uploader.clone()
-                                                } else {
-                                                    format!("{} • {rel}", item.uploader)
-                                                };
                                                 let frac = progress_fraction(
                                                     item.watched,
                                                     item.progress_seconds,
                                                     item.duration,
                                                 );
-                                                if render_grid_card(
+                                                match render_grid_card(
                                                     ui,
                                                     card_w,
                                                     tex,
                                                     &item.title,
-                                                    &sub,
+                                                    &item.uploader,
+                                                    &rel,
                                                     "",
                                                     frac,
                                                     |ui| {
@@ -2866,10 +2923,19 @@ impl eframe::App for NewPipeApp {
                                                         }
                                                     },
                                                 ) {
-                                                    to_open = Some((
-                                                        item.url.clone(),
-                                                        item.title.clone(),
-                                                    ));
+                                                    CardClick::OpenVideo => {
+                                                        to_open = Some((
+                                                            item.url.clone(),
+                                                            item.title.clone(),
+                                                        ));
+                                                    }
+                                                    CardClick::OpenChannel => {
+                                                        to_open_ch = Some((
+                                                            item.channel_url.clone(),
+                                                            item.uploader.clone(),
+                                                        ));
+                                                    }
+                                                    CardClick::None => {}
                                                 }
                                                 ui.add_space(4.0);
                                             }
@@ -2881,21 +2947,17 @@ impl eframe::App for NewPipeApp {
                                     for item in &self.feed_items {
                                         let tex = self.thumbs.get_or_request(&item.url);
                                         let rel = fmt_relative_time(item.published_at);
-                                        let sub = if rel.is_empty() {
-                                            item.uploader.clone()
-                                        } else {
-                                            format!("{} • {rel}", item.uploader)
-                                        };
                                         let frac = progress_fraction(
                                             item.watched,
                                             item.progress_seconds,
                                             item.duration,
                                         );
-                                        if render_list_row(
+                                        match render_list_row(
                                             ui,
                                             tex,
                                             &item.title,
-                                            &sub,
+                                            &item.uploader,
+                                            &rel,
                                             "",
                                             frac,
                                             |ui| {
@@ -2934,7 +2996,17 @@ impl eframe::App for NewPipeApp {
                                                 }
                                             },
                                         ) {
-                                            to_open = Some((item.url.clone(), item.title.clone()));
+                                            CardClick::OpenVideo => {
+                                                to_open =
+                                                    Some((item.url.clone(), item.title.clone()));
+                                            }
+                                            CardClick::OpenChannel => {
+                                                to_open_ch = Some((
+                                                    item.channel_url.clone(),
+                                                    item.uploader.clone(),
+                                                ));
+                                            }
+                                            CardClick::None => {}
                                         }
                                     }
                                 }
@@ -2958,7 +3030,9 @@ impl eframe::App for NewPipeApp {
                                 self.db.list_playlist_items(pid).unwrap_or_default();
                             self.status = format!("Added \"{title}\" to active playlist.");
                         }
-                        if let Some((u, t, up)) = to_quick_play {
+                        if let Some((u, n)) = to_open_ch {
+                            self.open_channel_page(u, &n);
+                        } else if let Some((u, t, up)) = to_quick_play {
                             self.quick_play(u, t, up);
                         } else if let Some((u, t)) = to_open {
                             self.open_video_detail(u, &t);
@@ -2982,6 +3056,7 @@ impl eframe::App for NewPipeApp {
                         });
                         ui.add_space(10.0);
                         let mut to_open = None;
+                        let mut to_open_ch = None;
                         let avail_w = ui.available_width();
                         egui::ScrollArea::vertical().show(ui, |ui| match self.view_mode {
                             ViewMode::Grid => {
@@ -2994,12 +3069,21 @@ impl eframe::App for NewPipeApp {
                                             let tex = self.thumbs.get_or_request(&item.url);
                                             let dur = fmt_duration(item.duration);
                                             let up = item.uploader_name.as_deref().unwrap_or("");
-                                            if render_grid_card(
-                                                ui, card_w, tex, &item.name, up, &dur, 0.0,
+                                            match render_grid_card(
+                                                ui, card_w, tex, &item.name, up, "", &dur, 0.0,
                                                 |_ui| {},
                                             ) {
-                                                to_open =
-                                                    Some((item.url.clone(), item.name.clone()));
+                                                CardClick::OpenVideo => {
+                                                    to_open =
+                                                        Some((item.url.clone(), item.name.clone()));
+                                                }
+                                                CardClick::OpenChannel => {
+                                                    if let Some(cu) = &item.uploader_url {
+                                                        to_open_ch =
+                                                            Some((cu.clone(), up.to_string()));
+                                                    }
+                                                }
+                                                CardClick::None => {}
                                             }
                                             ui.add_space(4.0);
                                         }
@@ -3012,15 +3096,25 @@ impl eframe::App for NewPipeApp {
                                     let tex = self.thumbs.get_or_request(&item.url);
                                     let dur = fmt_duration(item.duration);
                                     let up = item.uploader_name.as_deref().unwrap_or("");
-                                    if render_list_row(
-                                        ui, tex, &item.name, up, &dur, 0.0, |_ui| {},
+                                    match render_list_row(
+                                        ui, tex, &item.name, up, "", &dur, 0.0, |_ui| {},
                                     ) {
-                                        to_open = Some((item.url.clone(), item.name.clone()));
+                                        CardClick::OpenVideo => {
+                                            to_open = Some((item.url.clone(), item.name.clone()));
+                                        }
+                                        CardClick::OpenChannel => {
+                                            if let Some(cu) = &item.uploader_url {
+                                                to_open_ch = Some((cu.clone(), up.to_string()));
+                                            }
+                                        }
+                                        CardClick::None => {}
                                     }
                                 }
                             }
                         });
-                        if let Some((u, t)) = to_open {
+                        if let Some((u, n)) = to_open_ch {
+                            self.open_channel_page(u, &n);
+                        } else if let Some((u, t)) = to_open {
                             self.open_video_detail(u, &t);
                         }
                     }
@@ -3149,6 +3243,22 @@ impl eframe::App for NewPipeApp {
                                                             assign_val.clone(),
                                                         ));
                                                     }
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                egui::RichText::new("Open Channel")
+                                                                    .color(egui::Color32::WHITE)
+                                                                    .size(11.5),
+                                                            )
+                                                            .fill(NEWPIPE_RED),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        to_open_ch = Some((
+                                                            sub.url.clone(),
+                                                            sub.name.clone(),
+                                                        ));
+                                                    }
                                                 },
                                             );
                                         });
@@ -3224,12 +3334,13 @@ impl eframe::App for NewPipeApp {
                                                 };
                                                 let uploader =
                                                     item.uploader_name.as_deref().unwrap_or("");
-                                                if render_grid_card(
+                                                match render_grid_card(
                                                     ui,
                                                     card_w,
                                                     tex,
                                                     &item.name,
                                                     uploader,
+                                                    "",
                                                     &dur,
                                                     0.0,
                                                     |ui| {
@@ -3264,17 +3375,28 @@ impl eframe::App for NewPipeApp {
                                                         }
                                                     },
                                                 ) {
-                                                    if is_ch {
-                                                        to_open_ch = Some((
-                                                            item.url.clone(),
-                                                            item.name.clone(),
-                                                        ));
-                                                    } else {
-                                                        to_open = Some((
-                                                            item.url.clone(),
-                                                            item.name.clone(),
-                                                        ));
+                                                    CardClick::OpenVideo => {
+                                                        if is_ch {
+                                                            to_open_ch = Some((
+                                                                item.url.clone(),
+                                                                item.name.clone(),
+                                                            ));
+                                                        } else {
+                                                            to_open = Some((
+                                                                item.url.clone(),
+                                                                item.name.clone(),
+                                                            ));
+                                                        }
                                                     }
+                                                    CardClick::OpenChannel => {
+                                                        if let Some(cu) = &item.uploader_url {
+                                                            to_open_ch = Some((
+                                                                cu.clone(),
+                                                                uploader.to_string(),
+                                                            ));
+                                                        }
+                                                    }
+                                                    CardClick::None => {}
                                                 }
                                                 ui.add_space(4.0);
                                             }
@@ -3292,11 +3414,12 @@ impl eframe::App for NewPipeApp {
                                             fmt_duration(item.duration)
                                         };
                                         let uploader = item.uploader_name.as_deref().unwrap_or("");
-                                        if render_list_row(
+                                        match render_list_row(
                                             ui,
                                             tex,
                                             &item.name,
                                             uploader,
+                                            "",
                                             &dur,
                                             0.0,
                                             |ui| {
@@ -3328,13 +3451,24 @@ impl eframe::App for NewPipeApp {
                                                 }
                                             },
                                         ) {
-                                            if is_ch {
-                                                to_open_ch =
-                                                    Some((item.url.clone(), item.name.clone()));
-                                            } else {
-                                                to_open =
-                                                    Some((item.url.clone(), item.name.clone()));
+                                            CardClick::OpenVideo => {
+                                                if is_ch {
+                                                    to_open_ch = Some((
+                                                        item.url.clone(),
+                                                        item.name.clone(),
+                                                    ));
+                                                } else {
+                                                    to_open =
+                                                        Some((item.url.clone(), item.name.clone()));
+                                                }
                                             }
+                                            CardClick::OpenChannel => {
+                                                if let Some(cu) = &item.uploader_url {
+                                                    to_open_ch =
+                                                        Some((cu.clone(), uploader.to_string()));
+                                                }
+                                            }
+                                            CardClick::None => {}
                                         }
                                     }
                                 }
@@ -3400,13 +3534,15 @@ impl eframe::App for NewPipeApp {
                                     &item.title,
                                     &item.uploader,
                                     "",
+                                    "",
                                     0.0,
                                     |ui| {
                                         if ui.small_button("Remove").clicked() {
                                             remove_idx = Some(idx);
                                         }
                                     },
-                                ) {
+                                ) == CardClick::OpenVideo
+                                {
                                     open_idx = Some(idx);
                                 }
                             }
@@ -3478,13 +3614,15 @@ impl eframe::App for NewPipeApp {
                                         &item.title,
                                         &item.uploader,
                                         "",
+                                        "",
                                         0.0,
                                         |ui| {
                                             if ui.small_button("Remove").clicked() {
                                                 to_remove = Some((pid, item.stream_url.clone()));
                                             }
                                         },
-                                    ) {
+                                    ) == CardClick::OpenVideo
+                                    {
                                         to_open =
                                             Some((item.stream_url.clone(), item.title.clone()));
                                     }
@@ -3518,12 +3656,22 @@ impl eframe::App for NewPipeApp {
                             for item in &self.history_items {
                                 let tex = self.thumbs.get_or_request(&item.stream_url);
                                 let rel = fmt_relative_time(item.watched_at);
-                                let sub = if rel.is_empty() {
-                                    item.uploader.clone()
+                                let meta = if rel.is_empty() {
+                                    String::new()
                                 } else {
-                                    format!("{} • watched {rel}", item.uploader)
+                                    format!("watched {rel}")
                                 };
-                                if render_list_row(ui, tex, &item.title, &sub, "", 1.0, |_ui| {}) {
+                                if render_list_row(
+                                    ui,
+                                    tex,
+                                    &item.title,
+                                    &item.uploader,
+                                    &meta,
+                                    "",
+                                    1.0,
+                                    |_ui| {},
+                                ) == CardClick::OpenVideo
+                                {
                                     to_open = Some((item.stream_url.clone(), item.title.clone()));
                                 }
                             }
