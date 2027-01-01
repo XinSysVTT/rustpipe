@@ -2050,6 +2050,35 @@ impl NewPipeApp {
                                                 toggle_fs = true;
                                             }
                                         }
+                                        egui::ComboBox::from_id_salt("player_quality_combo")
+                                            .selected_text(self.quality.label())
+                                            .width(64.0)
+                                            .show_ui(ui, |ui| {
+                                                for q in [
+                                                    QualityPref::Best,
+                                                    QualityPref::Q1080p,
+                                                    QualityPref::Q720p,
+                                                    QualityPref::Q480p,
+                                                    QualityPref::AudioOnly,
+                                                ] {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.quality,
+                                                            q,
+                                                            q.label(),
+                                                        )
+                                                        .clicked()
+                                                        && is_embedded_playing
+                                                    {
+                                                        d.resume_seconds = self.player_pos as i64;
+                                                        do_play = Some((
+                                                            q == QualityPref::AudioOnly,
+                                                            true,
+                                                            false,
+                                                        ));
+                                                    }
+                                                }
+                                            });
                                         egui::ComboBox::from_id_salt("speed_combo")
                                             .selected_text(format!("{}x", self.player_speed))
                                             .width(48.0)
@@ -2252,11 +2281,18 @@ impl NewPipeApp {
                             .width(190.0)
                             .show_ui(ui, |ui| {
                                 for lang in &d.audio_languages {
-                                    ui.selectable_value(
-                                        &mut d.selected_audio_lang,
-                                        lang.clone(),
-                                        lang,
-                                    );
+                                    if ui
+                                        .selectable_value(
+                                            &mut d.selected_audio_lang,
+                                            lang.clone(),
+                                            lang,
+                                        )
+                                        .clicked()
+                                        && is_embedded_playing
+                                    {
+                                        d.resume_seconds = self.player_pos as i64;
+                                        do_play = Some((false, true, false));
+                                    }
                                 }
                             });
                     });
@@ -2273,13 +2309,27 @@ impl NewPipeApp {
                             .selected_text(selected_label)
                             .width(190.0)
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut d.selected_subtitle_idx, None, "Off");
+                                if ui
+                                    .selectable_value(&mut d.selected_subtitle_idx, None, "Off")
+                                    .clicked()
+                                    && is_embedded_playing
+                                {
+                                    d.resume_seconds = self.player_pos as i64;
+                                    do_play = Some((false, true, false));
+                                }
                                 for (idx, sub) in subs.iter().enumerate() {
-                                    ui.selectable_value(
-                                        &mut d.selected_subtitle_idx,
-                                        Some(idx),
-                                        sub.display_label(),
-                                    );
+                                    if ui
+                                        .selectable_value(
+                                            &mut d.selected_subtitle_idx,
+                                            Some(idx),
+                                            sub.display_label(),
+                                        )
+                                        .clicked()
+                                        && is_embedded_playing
+                                    {
+                                        d.resume_seconds = self.player_pos as i64;
+                                        do_play = Some((false, true, false));
+                                    }
                                 }
                             });
                     });
@@ -2531,6 +2581,23 @@ impl eframe::App for NewPipeApp {
         self.poll_bg(ctx);
         if self.detail.is_none() && self.embedded_playing {
             self.stop_embedded_player();
+        }
+
+        // Mouse side Back button (Mouse4 / Extra1) or Alt+Left navigation
+        let mouse_back = ctx.input(|i| {
+            i.pointer.button_clicked(egui::PointerButton::Extra1)
+                || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft))
+        });
+        if mouse_back {
+            if self.video_fullscreen {
+                self.video_fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            } else if self.detail.is_some() {
+                self.stop_embedded_player();
+                self.detail = None;
+            } else if self.channel_page.is_some() {
+                self.channel_page = None;
+            }
         }
 
         let in_video_fs = self.video_fullscreen && self.embedded_playing && self.detail.is_some();
