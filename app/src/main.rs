@@ -190,6 +190,8 @@ enum BgResult {
         buffering: bool,
         buffer_percent: i64,
         eof_reached: bool,
+        volume: Option<f32>,
+        muted: Option<bool>,
     },
     SponsorSkipped {
         category: String,
@@ -485,6 +487,8 @@ impl NewPipeApp {
                         buffering: st.buffering,
                         buffer_percent: st.buffer_percent,
                         eof_reached: st.eof_reached,
+                        volume: st.volume,
+                        muted: st.muted,
                     });
 
                     if sb_enabled {
@@ -750,12 +754,20 @@ impl NewPipeApp {
                     buffering,
                     buffer_percent,
                     eof_reached,
+                    volume,
+                    muted,
                 } => {
                     self.player_pos = pos as f64;
                     self.player_dur = duration as f64;
                     self.player_paused = paused;
                     self.player_buffering = buffering;
                     self.player_buffer_pct = buffer_percent;
+                    if let Some(v) = volume {
+                        self.player_volume = v.clamp(0.0, 100.0);
+                    }
+                    if let Some(m) = muted {
+                        self.player_muted = m;
+                    }
                     if duration > 0 && pos > 0 {
                         let _ = self.db.save_progress(&url, pos, duration);
                         if let Some(d) = &mut self.detail {
@@ -1844,28 +1856,32 @@ impl NewPipeApp {
             toggle_fs = true;
         }
         if is_embedded_playing && !ctx.wants_keyboard_input() {
-            let (k_f, k_space, k_left, k_right, k_up, k_down, k_m) = ctx.input(|i| {
-                (
-                    i.key_pressed(egui::Key::F),
-                    i.key_pressed(egui::Key::Space),
-                    i.key_pressed(egui::Key::ArrowLeft),
-                    i.key_pressed(egui::Key::ArrowRight),
-                    i.key_pressed(egui::Key::ArrowUp),
-                    i.key_pressed(egui::Key::ArrowDown),
-                    i.key_pressed(egui::Key::M),
-                )
-            });
+            let (k_f, k_space, k_k, k_j, k_l, k_left, k_right, k_up, k_down, k_m) =
+                ctx.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::F),
+                        i.key_pressed(egui::Key::Space),
+                        i.key_pressed(egui::Key::K),
+                        i.key_pressed(egui::Key::J),
+                        i.key_pressed(egui::Key::L),
+                        i.key_pressed(egui::Key::ArrowLeft),
+                        i.key_pressed(egui::Key::ArrowRight),
+                        i.key_pressed(egui::Key::ArrowUp),
+                        i.key_pressed(egui::Key::ArrowDown),
+                        i.key_pressed(egui::Key::M),
+                    )
+                });
             if k_f {
                 toggle_fs = true;
             }
-            if k_space {
+            if k_space || k_k {
                 self.player_paused = !self.player_paused;
                 thread::spawn(mpv_ipc::toggle_pause);
             }
-            if k_left {
+            if k_left || k_j {
                 thread::spawn(|| mpv_ipc::seek_relative(-10.0));
             }
-            if k_right {
+            if k_right || k_l {
                 thread::spawn(|| mpv_ipc::seek_relative(10.0));
             }
             if k_up {

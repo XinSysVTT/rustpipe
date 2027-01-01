@@ -14,6 +14,8 @@ pub struct PlaybackState {
     pub buffering: bool,
     pub buffer_percent: i64,
     pub eof_reached: bool,
+    pub volume: Option<f32>,
+    pub muted: Option<bool>,
 }
 
 fn open_pipe_with_retry() -> Option<File> {
@@ -47,7 +49,9 @@ pub fn get_playback_state() -> Option<PlaybackState> {
         r#"{"command":["get_property","pause"],"request_id":3}"#, "\n",
         r#"{"command":["get_property","paused-for-cache"],"request_id":4}"#, "\n",
         r#"{"command":["get_property","cache-buffering-state"],"request_id":5}"#, "\n",
-        r#"{"command":["get_property","eof-reached"],"request_id":6}"#, "\n"
+        r#"{"command":["get_property","eof-reached"],"request_id":6}"#, "\n",
+        r#"{"command":["get_property","volume"],"request_id":7}"#, "\n",
+        r#"{"command":["get_property","mute"],"request_id":8}"#, "\n"
     );
     pipe.write_all(batch.as_bytes()).ok()?;
     pipe.flush().ok()?;
@@ -59,9 +63,11 @@ pub fn get_playback_state() -> Option<PlaybackState> {
     let mut buffering: Option<bool> = None;
     let mut buf_pct: Option<i64> = None;
     let mut eof: Option<bool> = None;
+    let mut volume: Option<f32> = None;
+    let mut muted: Option<bool> = None;
 
     let mut line = String::new();
-    for _ in 0..36 {
+    for _ in 0..44 {
         line.clear();
         if reader.read_line(&mut line).ok()? == 0 {
             break;
@@ -74,6 +80,8 @@ pub fn get_playback_state() -> Option<PlaybackState> {
                 Some(4) => buffering = v.get("data").and_then(|d| d.as_bool()),
                 Some(5) => buf_pct = v.get("data").and_then(|d| d.as_i64()),
                 Some(6) => eof = v.get("data").and_then(|d| d.as_bool()),
+                Some(7) => volume = v.get("data").and_then(|d| d.as_f64()).map(|f| f as f32),
+                Some(8) => muted = v.get("data").and_then(|d| d.as_bool()),
                 _ => {}
             }
             if pos.is_some()
@@ -82,6 +90,8 @@ pub fn get_playback_state() -> Option<PlaybackState> {
                 && buffering.is_some()
                 && buf_pct.is_some()
                 && eof.is_some()
+                && volume.is_some()
+                && muted.is_some()
             {
                 break;
             }
@@ -95,6 +105,8 @@ pub fn get_playback_state() -> Option<PlaybackState> {
         buffering: buffering.unwrap_or(false),
         buffer_percent: buf_pct.unwrap_or(100),
         eof_reached: eof.unwrap_or(false),
+        volume,
+        muted,
     })
 }
 
@@ -125,8 +137,4 @@ pub fn toggle_mute() {
 pub fn set_speed(speed: f32) {
     let cmd = format!(r#"{{"command":["set_property","speed",{speed:.2}]}}"#);
     send_single_command(&cmd);
-}
-
-pub fn toggle_fullscreen() {
-    send_single_command(r#"{"command":["cycle","fullscreen"]}"#);
 }

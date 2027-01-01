@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 #[cfg(windows)]
@@ -6,6 +7,39 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const INPUT_CONF: &str = "\
+MBTN_LEFT cycle pause
+MBTN_LEFT_DBL ignore
+WHEEL_UP add volume 5
+WHEEL_DOWN add volume -5
+SPACE cycle pause
+k cycle pause
+j seek -10
+l seek 10
+LEFT seek -10
+RIGHT seek 10
+UP add volume 5
+DOWN add volume -5
+m cycle mute
+c cycle sub-visibility
+0 seek 0 absolute-percent
+1 seek 10 absolute-percent
+2 seek 20 absolute-percent
+3 seek 30 absolute-percent
+4 seek 40 absolute-percent
+5 seek 50 absolute-percent
+6 seek 60 absolute-percent
+7 seek 70 absolute-percent
+8 seek 80 absolute-percent
+9 seek 90 absolute-percent
+";
+
+fn ensure_input_conf() -> Option<PathBuf> {
+    let path = crate::paths::data_dir().join("mpv-input.conf");
+    fs::write(&path, INPUT_CONF).ok()?;
+    Some(path)
+}
 
 fn locate_mpv() -> PathBuf {
     let exe_dir = std::env::current_exe()
@@ -26,7 +60,7 @@ fn locate_mpv() -> PathBuf {
 }
 
 /// Launches mpv with a direct video URL, optional separate audio track, optional subtitle URL,
-/// and optional Win32 `wid` to embed directly inside the NewPipe window.
+/// and optional Win32 `wid` to embed directly inside the RustPipe window.
 pub fn play_in_mpv(
     title: &str,
     video_url: &str,
@@ -46,15 +80,19 @@ pub fn play_in_mpv(
         .arg("--demuxer-max-bytes=64MiB")
         .arg("--demuxer-max-back-bytes=32MiB")
         .arg("--hr-seek=no")
+        .arg("--osd-level=1")
         .arg(format!("--force-media-title={title}"))
         .arg("--input-ipc-server=\\\\.\\pipe\\rustpipe-mpv");
+    if let Some(conf) = ensure_input_conf() {
+        cmd.arg(format!("--input-conf={}", conf.display()));
+    }
     if start_seconds > 5 {
         cmd.arg(format!("--start={start_seconds}"));
     }
     if let Some(hwnd) = wid {
         cmd.arg(format!("--wid={hwnd}"))
             .arg("--keep-open=yes")
-            .arg("--osc=yes");
+            .arg("--osc=no");
     }
     if audio_only {
         cmd.arg("--force-window=yes");
