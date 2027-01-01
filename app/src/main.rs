@@ -207,6 +207,7 @@ enum BgResult {
         eof_reached: bool,
         volume: Option<f32>,
         muted: Option<bool>,
+        cache_end: f64,
     },
     SponsorSkipped {
         category: String,
@@ -264,6 +265,7 @@ struct NewPipeApp {
     player_paused: bool,
     player_buffering: bool,
     player_buffer_pct: i64,
+    player_cache_end: f64,
     video_fullscreen: bool,
     last_mouse_activity: Instant,
     last_mouse_pos: Option<egui::Pos2>,
@@ -388,6 +390,7 @@ impl NewPipeApp {
             player_paused: false,
             player_buffering: false,
             player_buffer_pct: 100,
+            player_cache_end: 0.0,
             video_fullscreen: false,
             last_mouse_activity: Instant::now(),
             last_mouse_pos: None,
@@ -485,6 +488,7 @@ impl NewPipeApp {
         self.player_paused = false;
         self.player_buffering = false;
         self.player_buffer_pct = 100;
+        self.player_cache_end = 0.0;
         self.video_fullscreen = false;
         if let Some(host) = &mut self.embed_host {
             host.hide();
@@ -593,6 +597,7 @@ impl NewPipeApp {
                         eof_reached: st.eof_reached,
                         volume: st.volume,
                         muted: st.muted,
+                        cache_end: st.cache_end,
                     });
 
                     if sb_enabled && !stop.load(Ordering::Relaxed) {
@@ -652,6 +657,7 @@ impl NewPipeApp {
             self.player_paused = false;
             self.player_buffering = false;
             self.player_buffer_pct = 100;
+            self.player_cache_end = 0.0;
             if self.video_fullscreen {
                 self.video_fullscreen = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -961,6 +967,7 @@ impl NewPipeApp {
                     eof_reached,
                     volume,
                     muted,
+                    cache_end,
                 } => {
                     if gen != self.play_gen {
                         continue;
@@ -970,6 +977,7 @@ impl NewPipeApp {
                     self.player_paused = paused;
                     self.player_buffering = buffering;
                     self.player_buffer_pct = buffer_percent;
+                    self.player_cache_end = cache_end.max(0.0);
                     if let Some(v) = volume {
                         self.player_volume = v.clamp(0.0, 100.0);
                     }
@@ -2719,6 +2727,33 @@ impl NewPipeApp {
                 self.player_muted = !self.player_muted;
                 thread::spawn(mpv_ipc::toggle_mute);
             }
+            let (k_c, digit_seek) = ctx.input(|i| {
+                let c = i.key_pressed(egui::Key::C);
+                let num_keys = [
+                    (egui::Key::Num0, 0.0_f64),
+                    (egui::Key::Num1, 0.1),
+                    (egui::Key::Num2, 0.2),
+                    (egui::Key::Num3, 0.3),
+                    (egui::Key::Num4, 0.4),
+                    (egui::Key::Num5, 0.5),
+                    (egui::Key::Num6, 0.6),
+                    (egui::Key::Num7, 0.7),
+                    (egui::Key::Num8, 0.8),
+                    (egui::Key::Num9, 0.9),
+                ];
+                let pct = num_keys.into_iter().find_map(|(k, p)| i.key_pressed(k).then_some(p));
+                (c, pct)
+            });
+            if k_c {
+                thread::spawn(mpv_ipc::toggle_subtitles);
+            }
+            if let Some(pct) = digit_seek {
+                if self.player_dur > 0.0 {
+                    let target = self.player_dur * pct;
+                    self.player_pos = target;
+                    thread::spawn(move || mpv_ipc::seek_absolute(target));
+                }
+            }
         }
         let detail_subbed_url = self.detail.as_ref().and_then(|d| {
             let up_url = d.stream.uploader_url.as_deref().unwrap_or("");
@@ -2780,7 +2815,32 @@ impl NewPipeApp {
                 ui.vertical(|ui| {
                     ui.set_width(player_w);
                     if is_embedded_playing {
-                        let (rect, _) = ui.allocate_exact_size(player_size, egui::Sense::hover());
+                        let (rect, mut vid_resp) =
+                            ui.allocate_exact_size(player_size, egui::Sense::click());
+                        vid_resp = if show_controls {
+                            vid_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        } else {
+                            vid_resp.on_hover_cursor(egui::CursorIcon::None)
+                        };
+                        if vid_resp.double_clicked() {
+                            // Undo the first click's pause toggle and toggle fullscreen
+                            self.player_paused = !self.player_paused;
+                            thread::spawn(mpv_ipc::toggle_pause);
+                            toggle_fs = true;
+                        } else if vid_resp.clicked() {
+                            self.player_paused = !self.player_paused;
+                            thread::spawn(mpv_ipc::toggle_pause);
+                        }
+                        if vid_resp.hovered() {
+                            let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+                            if scroll_y.abs() > 0.1 {
+                                self.player_volume = (self.player_volume
+                                    + if scroll_y > 0.0 { 5.0 } else { -5.0 })
+                                .clamp(0.0, 100.0);
+                                let v = self.player_volume;
+                                thread::spawn(move || mpv_ipc::set_volume(v));
+                            }
+                        }
                         ui.painter()
                             .rect_filled(rect, egui::Rounding::ZERO, egui::Color32::BLACK);
                         player_rect_opt = Some(rect);
@@ -2825,6 +2885,21 @@ impl NewPipeApp {
                                 egui::Rounding::same(2.0),
                                 egui::Color32::from_rgb(0x44, 0x44, 0x44),
                             );
+                            // Paint buffered range ahead of current playback position
+                            if is_embedded_playing && total_dur > 0.0 && self.player_cache_end > 0.0
+                            {
+                                let buf_frac =
+                                    (self.player_cache_end / total_dur).clamp(0.0, 1.0) as f32;
+                                let buf_x = track_rect.left() + track_rect.width() * buf_frac;
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_max(
+                                        track_rect.left_top(),
+                                        egui::pos2(buf_x, track_rect.bottom()),
+                                    ),
+                                    egui::Rounding::same(2.0),
+                                    egui::Color32::from_rgb(0x78, 0x78, 0x78),
+                                );
+                            }
                             let frac = if total_dur > 0.0 {
                                 (cur_pos / total_dur).clamp(0.0, 1.0) as f32
                             } else {

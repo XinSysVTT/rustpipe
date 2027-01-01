@@ -18,6 +18,7 @@ pub struct PlaybackState {
     pub eof_reached: bool,
     pub volume: Option<f32>,
     pub muted: Option<bool>,
+    pub cache_end: f64,
 }
 
 fn open_pipe_with_retry() -> Option<File> {
@@ -54,7 +55,8 @@ pub fn get_playback_state() -> Option<PlaybackState> {
         r#"{"command":["get_property","cache-buffering-state"],"request_id":5}"#, "\n",
         r#"{"command":["get_property","eof-reached"],"request_id":6}"#, "\n",
         r#"{"command":["get_property","volume"],"request_id":7}"#, "\n",
-        r#"{"command":["get_property","mute"],"request_id":8}"#, "\n"
+        r#"{"command":["get_property","mute"],"request_id":8}"#, "\n",
+        r#"{"command":["get_property","demuxer-cache-time"],"request_id":9}"#, "\n"
     );
     pipe.write_all(batch.as_bytes()).ok()?;
     pipe.flush().ok()?;
@@ -68,10 +70,11 @@ pub fn get_playback_state() -> Option<PlaybackState> {
     let mut eof: Option<bool> = None;
     let mut volume: Option<f32> = None;
     let mut muted: Option<bool> = None;
+    let mut cache_end: Option<f64> = None;
 
-    let mut replied_mask: u8 = 0;
+    let mut replied_mask: u16 = 0;
     let mut line = String::new();
-    for _ in 0..44 {
+    for _ in 0..48 {
         line.clear();
         if reader.read_line(&mut line).ok()? == 0 {
             break;
@@ -110,10 +113,14 @@ pub fn get_playback_state() -> Option<PlaybackState> {
                     replied_mask |= 1 << 7;
                     muted = v.get("data").and_then(|d| d.as_bool());
                 }
+                Some(9) => {
+                    replied_mask |= 1 << 8;
+                    cache_end = v.get("data").and_then(|d| d.as_f64());
+                }
                 _ => {}
             }
-            // Exit immediately once all 8 request_ids replied (even on null/property-unavailable)
-            if replied_mask == 0xFF {
+            // Exit immediately once all 9 request_ids replied (even on null/property-unavailable)
+            if replied_mask == 0x1FF {
                 break;
             }
         }
@@ -128,6 +135,7 @@ pub fn get_playback_state() -> Option<PlaybackState> {
         eof_reached: eof.unwrap_or(false),
         volume,
         muted,
+        cache_end: cache_end.unwrap_or(0.0),
     })
 }
 
@@ -158,4 +166,8 @@ pub fn toggle_mute() {
 pub fn set_speed(speed: f32) {
     let cmd = format!(r#"{{"command":["set_property","speed",{speed:.2}]}}"#);
     send_single_command(&cmd);
+}
+
+pub fn toggle_subtitles() {
+    send_single_command(r#"{"command":["cycle","sub-visibility"]}"#);
 }

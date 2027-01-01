@@ -10,6 +10,7 @@ mod win32 {
     pub const SS_BLACKRECT: u32 = 0x0000_0004;
     pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
     pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+    pub const WS_DISABLED: u32 = 0x0800_0000;
     pub const SW_HIDE: i32 = 0;
     pub const SW_SHOW: i32 = 5;
 
@@ -63,6 +64,7 @@ impl EmbeddedHost {
                 win32::WS_CHILD
                     | win32::WS_CLIPSIBLINGS
                     | win32::WS_CLIPCHILDREN
+                    | win32::WS_DISABLED
                     | win32::SS_BLACKRECT,
                 0,
                 0,

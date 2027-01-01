@@ -79,9 +79,11 @@ pub fn play_in_mpv(
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.arg("--ytdl=no")
         .arg("--network-timeout=15")
+        .arg("--no-window-dragging")
         .arg("--cache=yes")
-        .arg("--demuxer-max-bytes=64MiB")
-        .arg("--demuxer-max-back-bytes=32MiB")
+        .arg("--demuxer-readahead-secs=7200")
+        .arg("--demuxer-max-bytes=512MiB")
+        .arg("--demuxer-max-back-bytes=256MiB")
         .arg("--hr-seek=no")
         .arg("--osd-level=1")
         .arg(format!("--volume={:.0}", volume.clamp(0.0, 130.0)))
