@@ -46,6 +46,7 @@ enum Tab {
 #[derive(PartialEq, Clone, Copy)]
 enum DetailTab {
     Description,
+    Chapters,
     Comments,
     Related,
 }
@@ -424,8 +425,7 @@ impl NewPipeApp {
             thread::sleep(Duration::from_millis(1200));
 
             while !stop.load(Ordering::Relaxed) {
-                if let (Some(pos), Some(dur)) = (mpv_ipc::get_time_pos(), mpv_ipc::get_duration()) {
-                    let paused = mpv_ipc::get_paused().unwrap_or(false);
+                if let Some((pos, dur, paused)) = mpv_ipc::get_playback_state() {
                     let _ = tx.send(BgResult::PlaybackProgress {
                         url: url.clone(),
                         pos: pos.round() as i64,
@@ -449,7 +449,7 @@ impl NewPipeApp {
                         }
                     }
                 }
-                thread::sleep(Duration::from_millis(600));
+                thread::sleep(Duration::from_millis(500));
             }
         });
     }
@@ -716,6 +716,8 @@ impl NewPipeApp {
         }
         if updated || self.busy {
             ctx.request_repaint();
+        } else if self.embedded_playing {
+            ctx.request_repaint_after(Duration::from_millis(300));
         }
     }
 
@@ -1772,6 +1774,26 @@ impl NewPipeApp {
                                 egui::Rounding::same(2.0),
                                 NEWPIPE_RED,
                             );
+                            // Paint chapter tick marks along the seekbar
+                            if total_dur > 0.0 {
+                                if let Some(chapters) = &d.stream.chapters {
+                                    for ch in chapters {
+                                        if ch.start_seconds > 0 {
+                                            let cf = (ch.start_seconds as f64 / total_dur)
+                                                .clamp(0.0, 1.0)
+                                                as f32;
+                                            let cx = track_rect.left() + track_rect.width() * cf;
+                                            ui.painter().line_segment(
+                                                [
+                                                    egui::pos2(cx, track_rect.top() - 1.0),
+                                                    egui::pos2(cx, track_rect.bottom() + 1.0),
+                                                ],
+                                                egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             ui.painter().circle_filled(
                                 egui::pos2(fill_x, track_y),
                                 if bar_resp.hovered() || bar_resp.dragged() {
@@ -1865,8 +1887,20 @@ impl NewPipeApp {
                                 } else {
                                     "0:00".into()
                                 };
+                                let active_ch = d.stream.chapters.as_ref().and_then(|chs| {
+                                    let p = cur_pos as i64;
+                                    chs.iter().rev().find(|c| c.start_seconds <= p)
+                                });
+                                let time_lbl = if let Some(ch) = active_ch {
+                                    format!(
+                                        "{pos_txt} / {dur_txt}  •  {}",
+                                        truncate_chars(&ch.title, 22)
+                                    )
+                                } else {
+                                    format!("{pos_txt} / {dur_txt}")
+                                };
                                 ui.label(
-                                    egui::RichText::new(format!("{pos_txt} / {dur_txt}"))
+                                    egui::RichText::new(time_lbl)
                                         .color(NP_TEXT_MUTED)
                                         .size(11.5),
                                 );
@@ -2127,6 +2161,14 @@ impl NewPipeApp {
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut d.detail_tab, DetailTab::Description, "DESCRIPTION");
+                let ch_count = d.stream.chapters.as_ref().map(|c| c.len()).unwrap_or(0);
+                if ch_count > 0 {
+                    ui.selectable_value(
+                        &mut d.detail_tab,
+                        DetailTab::Chapters,
+                        format!("CHAPTERS ({ch_count})"),
+                    );
+                }
                 if ui
                     .selectable_value(&mut d.detail_tab, DetailTab::Comments, "COMMENTS")
                     .clicked()
@@ -2153,6 +2195,65 @@ impl NewPipeApp {
                     ui.label(
                         egui::RichText::new(desc).color(egui::Color32::from_rgb(220, 220, 220)),
                     );
+                }
+                DetailTab::Chapters => {
+                    let chapters = d.stream.chapters.clone().unwrap_or_default();
+                    let cur_sec = self.player_pos as i64;
+                    for (idx, ch) in chapters.iter().enumerate() {
+                        let next_start = chapters
+                            .get(idx + 1)
+                            .map(|n| n.start_seconds)
+                            .unwrap_or(i64::MAX);
+                        let is_current = is_embedded_playing
+                            && cur_sec >= ch.start_seconds
+                            && cur_sec < next_start;
+                        let bg = if is_current {
+                            egui::Color32::from_rgb(0x36, 0x1E, 0x1E)
+                        } else {
+                            NP_CARD
+                        };
+                        egui::Frame::none()
+                            .fill(bg)
+                            .rounding(egui::Rounding::same(5.0))
+                            .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width() - 20.0).max(200.0));
+                                ui.horizontal(|ui| {
+                                    let ts = if ch.start_seconds == 0 {
+                                        "0:00".to_string()
+                                    } else {
+                                        fmt_duration(Some(ch.start_seconds))
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(&ts)
+                                                    .color(egui::Color32::WHITE)
+                                                    .strong(),
+                                            )
+                                            .fill(NEWPIPE_RED),
+                                        )
+                                        .clicked()
+                                    {
+                                        let target = ch.start_seconds as f64;
+                                        if is_embedded_playing {
+                                            self.player_pos = target;
+                                            thread::spawn(move || mpv_ipc::seek_absolute(target));
+                                        } else {
+                                            d.resume_seconds = ch.start_seconds;
+                                            do_play = Some((false, true, false));
+                                        }
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(&ch.title)
+                                            .color(egui::Color32::WHITE)
+                                            .size(13.5),
+                                    );
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
                 }
                 DetailTab::Comments => {
                     if d.loading_comments {

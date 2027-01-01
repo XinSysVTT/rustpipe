@@ -16,6 +16,7 @@ import org.schabi.newpipe.extractor.search.SearchInfo;
 import org.schabi.newpipe.extractor.stream.AudioStream;
 import org.schabi.newpipe.extractor.stream.StreamInfo;
 import org.schabi.newpipe.extractor.stream.StreamInfoItem;
+import org.schabi.newpipe.extractor.stream.StreamSegment;
 import org.schabi.newpipe.extractor.stream.SubtitlesStream;
 import org.schabi.newpipe.extractor.stream.VideoStream;
 
@@ -169,6 +170,16 @@ public class Main {
                         }
                     }
 
+                    List<Map<String, Object>> chapters = new ArrayList<>();
+                    if (info.getStreamSegments() != null) {
+                        for (StreamSegment seg : info.getStreamSegments()) {
+                            Map<String, Object> cm = new HashMap<>();
+                            cm.put("title", seg.getTitle() != null ? seg.getTitle() : "");
+                            cm.put("startSeconds", seg.getStartTimeSeconds());
+                            chapters.add(cm);
+                        }
+                    }
+
                     String desc = "";
                     if (info.getDescription() != null && info.getDescription().content() != null) {
                         desc = stripHtml(info.getDescription().content());
@@ -187,6 +198,7 @@ public class Main {
                     out.put("videoStreams", videoStreams);
                     out.put("audioStreams", audioStreams);
                     out.put("subtitles", subtitles);
+                    out.put("chapters", chapters);
                     out.put("related", related);
                     System.out.println(GSON.toJson(out));
                 }

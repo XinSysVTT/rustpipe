@@ -133,6 +133,13 @@ impl SubtitleOption {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct ChapterItem {
+    pub title: String,
+    #[serde(rename = "startSeconds")]
+    pub start_seconds: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct StreamResponse {
     pub ok: bool,
     pub title: Option<String>,
@@ -152,6 +159,7 @@ pub struct StreamResponse {
     #[serde(rename = "audioStreams")]
     pub audio_streams: Option<Vec<AudioOption>>,
     pub subtitles: Option<Vec<SubtitleOption>>,
+    pub chapters: Option<Vec<ChapterItem>>,
     pub related: Option<Vec<SearchItem>>,
     pub error: Option<String>,
 }

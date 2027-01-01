@@ -1,77 +1,102 @@
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::sync::Mutex;
+use std::time::Duration;
 
 const PIPE_PATH: &str = r"\\.\pipe\rustpipe-mpv";
 
-fn send_ipc_json(payload: &str) -> Option<serde_json::Value> {
-    let mut pipe = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(PIPE_PATH)
-        .ok()?;
-    pipe.write_all(payload.as_bytes()).ok()?;
-    pipe.write_all(b"\n").ok()?;
-    pipe.flush().ok()?;
-    let mut reader = BufReader::new(pipe);
-    let mut line = String::new();
-    for _ in 0..8 {
-        line.clear();
-        if reader.read_line(&mut line).ok()? == 0 {
-            break;
-        }
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-            if v.get("data").is_some() || v.get("error").is_some() {
-                return Some(v);
-            }
+// Serialize all named-pipe access so commands never collide with the poller on Windows (ERROR_PIPE_BUSY)
+static IPC_LOCK: Mutex<()> = Mutex::new(());
+
+fn open_pipe_with_retry() -> Option<File> {
+    for _ in 0..5 {
+        match OpenOptions::new().read(true).write(true).open(PIPE_PATH) {
+            Ok(f) => return Some(f),
+            Err(_) => std::thread::sleep(Duration::from_millis(35)),
         }
     }
     None
 }
 
-pub fn get_time_pos() -> Option<f64> {
-    let v = send_ipc_json(r#"{"command":["get_property","time-pos"]}"#)?;
-    v.get("data")?.as_f64()
+fn send_single_command(payload: &str) {
+    let _guard = IPC_LOCK.lock().ok();
+    let Some(mut pipe) = open_pipe_with_retry() else {
+        return;
+    };
+    let _ = pipe.write_all(payload.as_bytes());
+    let _ = pipe.write_all(b"\n");
+    let _ = pipe.flush();
 }
 
-pub fn get_duration() -> Option<f64> {
-    let v = send_ipc_json(r#"{"command":["get_property","duration"]}"#)?;
-    v.get("data")?.as_f64()
-}
+/// Fetches `(time_pos, duration, paused)` over ONE named-pipe connection (avoids ERROR_PIPE_BUSY).
+pub fn get_playback_state() -> Option<(f64, f64, bool)> {
+    let _guard = IPC_LOCK.lock().ok()?;
+    let mut pipe = open_pipe_with_retry()?;
 
-pub fn get_paused() -> Option<bool> {
-    let v = send_ipc_json(r#"{"command":["get_property","pause"]}"#)?;
-    v.get("data")?.as_bool()
+    let batch = concat!(
+        r#"{"command":["get_property","time-pos"],"request_id":1}"#, "\n",
+        r#"{"command":["get_property","duration"],"request_id":2}"#, "\n",
+        r#"{"command":["get_property","pause"],"request_id":3}"#, "\n"
+    );
+    pipe.write_all(batch.as_bytes()).ok()?;
+    pipe.flush().ok()?;
+
+    let mut reader = BufReader::new(pipe);
+    let mut pos: Option<f64> = None;
+    let mut dur: Option<f64> = None;
+    let mut paused: Option<bool> = None;
+
+    let mut line = String::new();
+    for _ in 0..24 {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            break;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+            match v.get("request_id").and_then(|r| r.as_i64()) {
+                Some(1) => pos = v.get("data").and_then(|d| d.as_f64()),
+                Some(2) => dur = v.get("data").and_then(|d| d.as_f64()),
+                Some(3) => paused = v.get("data").and_then(|d| d.as_bool()),
+                _ => {}
+            }
+            if pos.is_some() && dur.is_some() && paused.is_some() {
+                break;
+            }
+        }
+    }
+
+    Some((pos?, dur?, paused.unwrap_or(false)))
 }
 
 pub fn seek_absolute(seconds: f64) {
     let cmd = format!(r#"{{"command":["seek",{seconds:.2},"absolute"]}}"#);
-    let _ = send_ipc_json(&cmd);
+    send_single_command(&cmd);
 }
 
 pub fn seek_relative(seconds: f64) {
     let cmd = format!(r#"{{"command":["seek",{seconds:.2},"relative"]}}"#);
-    let _ = send_ipc_json(&cmd);
+    send_single_command(&cmd);
 }
 
 pub fn toggle_pause() {
-    let _ = send_ipc_json(r#"{"command":["cycle","pause"]}"#);
+    send_single_command(r#"{"command":["cycle","pause"]}"#);
 }
 
 pub fn set_volume(volume: f32) {
     let v = volume.clamp(0.0, 130.0);
     let cmd = format!(r#"{{"command":["set_property","volume",{v:.1}]}}"#);
-    let _ = send_ipc_json(&cmd);
+    send_single_command(&cmd);
 }
 
 pub fn toggle_mute() {
-    let _ = send_ipc_json(r#"{"command":["cycle","mute"]}"#);
+    send_single_command(r#"{"command":["cycle","mute"]}"#);
 }
 
 pub fn set_speed(speed: f32) {
     let cmd = format!(r#"{{"command":["set_property","speed",{speed:.2}]}}"#);
-    let _ = send_ipc_json(&cmd);
+    send_single_command(&cmd);
 }
 
 pub fn toggle_fullscreen() {
-    let _ = send_ipc_json(r#"{"command":["cycle","fullscreen"]}"#);
+    send_single_command(r#"{"command":["cycle","fullscreen"]}"#);
 }
