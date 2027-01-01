@@ -7,7 +7,7 @@ mod win32 {
 
     pub type HWND = *mut c_void;
     pub const WS_CHILD: u32 = 0x4000_0000;
-    pub const WS_VISIBLE: u32 = 0x1000_0000;
+    pub const SS_BLACKRECT: u32 = 0x0000_0004;
     pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
     pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
     pub const SW_HIDE: i32 = 0;
@@ -60,7 +60,10 @@ impl EmbeddedHost {
                 0,
                 class_name.as_ptr(),
                 title.as_ptr(),
-                win32::WS_CHILD | win32::WS_CLIPSIBLINGS | win32::WS_CLIPCHILDREN,
+                win32::WS_CHILD
+                    | win32::WS_CLIPSIBLINGS
+                    | win32::WS_CLIPCHILDREN
+                    | win32::SS_BLACKRECT,
                 0,
                 0,
                 1,

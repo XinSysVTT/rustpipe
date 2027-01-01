@@ -69,6 +69,8 @@ pub fn play_in_mpv(
     audio_only: bool,
     wid: Option<isize>,
     start_seconds: i64,
+    volume: f32,
+    muted: bool,
 ) -> Result<Child> {
     let mpv = locate_mpv();
     let mut cmd = Command::new(&mpv);
@@ -81,8 +83,12 @@ pub fn play_in_mpv(
         .arg("--demuxer-max-back-bytes=32MiB")
         .arg("--hr-seek=no")
         .arg("--osd-level=1")
+        .arg(format!("--volume={:.0}", volume.clamp(0.0, 130.0)))
         .arg(format!("--force-media-title={title}"))
         .arg("--input-ipc-server=\\\\.\\pipe\\rustpipe-mpv");
+    if muted {
+        cmd.arg("--mute=yes");
+    }
     if let Some(conf) = ensure_input_conf() {
         cmd.arg(format!("--input-conf={}", conf.display()));
     }

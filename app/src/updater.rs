@@ -152,7 +152,8 @@ pub fn download_and_apply_update(
     let pid = std::process::id();
     let script_path = temp_root.join("apply.ps1");
     let script = format!(
-        "$pidToWait = {pid}\n\
+        "\u{FEFF}$ErrorActionPreference = 'Stop'\n\
+         $pidToWait = {pid}\n\
          try {{ Wait-Process -Id $pidToWait -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}\n\
          Start-Sleep -Milliseconds 400\n\
          Copy-Item -Path '{}\\*' -Destination '{}' -Recurse -Force\n\
@@ -182,4 +183,17 @@ pub fn download_and_apply_update(
         .map_err(|e| format!("Failed to launch updater script: {e}"))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_semver_compares_versions_accurately() {
+        assert!(parse_semver("v0.2.0").unwrap() > parse_semver("v0.1.0").unwrap());
+        assert!(parse_semver("0.10.0").unwrap() > parse_semver("0.2.0").unwrap());
+        assert_eq!(parse_semver("V1.2.3-beta"), Some((1, 2, 3)));
+        assert_eq!(parse_semver("not-a-version"), None);
+    }
 }

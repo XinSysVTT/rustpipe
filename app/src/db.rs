@@ -245,6 +245,19 @@ impl Database {
         Ok(())
     }
 
+    pub fn mark_all_feed_watched(&self, group_filter: Option<&str>) -> Result<()> {
+        if let Some(g) = group_filter {
+            self.conn.execute(
+                "UPDATE feed_items SET watched = 1
+                 WHERE channel_url IN (SELECT url FROM subscriptions WHERE group_name = ?1)",
+                params![g],
+            )?;
+        } else {
+            self.conn.execute("UPDATE feed_items SET watched = 1", [])?;
+        }
+        Ok(())
+    }
+
     pub fn create_playlist(&self, name: &str) -> Result<()> {
         self.conn.execute(
             "INSERT OR IGNORE INTO playlists (name) VALUES (?1)",
@@ -341,5 +354,133 @@ impl Database {
     pub fn clear_history(&self) -> Result<()> {
         self.conn.execute("DELETE FROM history", [])?;
         Ok(())
+    }
+
+    /// Creates a consistent single-file SQLite backup even while WAL mode is active.
+    pub fn backup_to(&self, dest: &std::path::Path) -> Result<()> {
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
+        }
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        self.conn
+            .execute("VACUUM INTO ?1", params![dest.to_string_lossy().as_ref()])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscriptions_groups_and_feed_filtering() {
+        let mut db = Database::open(":memory:").unwrap();
+        db.upsert_subscription(&Subscription {
+            service_id: 0,
+            url: "https://www.youtube.com/channel/UCtech1234567890123456".into(),
+            name: "Tech Channel".into(),
+            group_name: Some("Tech".into()),
+        })
+        .unwrap();
+        db.upsert_subscription(&Subscription {
+            service_id: 0,
+            url: "https://www.youtube.com/channel/UCgame1234567890123456".into(),
+            name: "Game Channel".into(),
+            group_name: Some("Gaming".into()),
+        })
+        .unwrap();
+
+        assert_eq!(db.list_groups().unwrap(), vec!["Gaming", "Tech"]);
+
+        db.upsert_feed_batch(&[
+            FeedItem {
+                url: "https://www.youtube.com/watch?v=vid11111111".into(),
+                channel_url: "https://www.youtube.com/channel/UCtech1234567890123456".into(),
+                title: "Rust Update".into(),
+                uploader: "Tech Channel".into(),
+                watched: false,
+                progress_seconds: 0,
+                duration: 0,
+                published_at: 200,
+            },
+            FeedItem {
+                url: "https://www.youtube.com/watch?v=vid22222222".into(),
+                channel_url: "https://www.youtube.com/channel/UCgame1234567890123456".into(),
+                title: "Game Review".into(),
+                uploader: "Game Channel".into(),
+                watched: false,
+                progress_seconds: 0,
+                duration: 0,
+                published_at: 100,
+            },
+        ])
+        .unwrap();
+
+        assert_eq!(db.list_feed(false, None).unwrap().len(), 2);
+        assert_eq!(db.list_feed(false, Some("Tech")).unwrap().len(), 1);
+
+        db.save_progress("https://www.youtube.com/watch?v=vid11111111", 42, 600)
+            .unwrap();
+        assert_eq!(
+            db.get_progress("https://www.youtube.com/watch?v=vid11111111"),
+            (42, 600)
+        );
+
+        db.set_feed_watched("https://www.youtube.com/watch?v=vid11111111", true)
+            .unwrap();
+        assert_eq!(db.list_feed(true, None).unwrap().len(), 1);
+
+        db.mark_all_feed_watched(Some("Gaming")).unwrap();
+        assert_eq!(db.list_feed(true, None).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn playlists_and_history_crud() {
+        let db = Database::open(":memory:").unwrap();
+        db.create_playlist("Watch Later").unwrap();
+        let pls = db.list_playlists().unwrap();
+        assert_eq!(pls.len(), 1);
+        let pid = pls[0].id;
+
+        db.add_to_playlist(pid, "https://youtu.be/abc12345678", "Test Video", "Uploader")
+            .unwrap();
+        assert_eq!(db.list_playlist_items(pid).unwrap().len(), 1);
+        db.remove_from_playlist(pid, "https://youtu.be/abc12345678")
+            .unwrap();
+        assert!(db.list_playlist_items(pid).unwrap().is_empty());
+
+        db.add_history("https://youtu.be/abc12345678", "Test Video", "Uploader")
+            .unwrap();
+        assert_eq!(db.list_history().unwrap().len(), 1);
+        db.clear_history().unwrap();
+        assert!(db.list_history().unwrap().is_empty());
+    }
+
+    #[test]
+    fn backup_to_includes_wal_writes_in_single_file() {
+        let dir = std::env::temp_dir().join(format!("rustpipe_wal_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src_path = dir.join("live.db");
+        let bak_path = dir.join("backup.db");
+
+        let db = Database::open(src_path.to_str().unwrap()).unwrap();
+        db.upsert_subscription(&Subscription {
+            service_id: 0,
+            url: "https://www.youtube.com/channel/UCwal12345678901234567".into(),
+            name: "WAL Channel".into(),
+            group_name: Some("Test".into()),
+        })
+        .unwrap();
+
+        db.backup_to(&bak_path).unwrap();
+        drop(db);
+
+        let restored = Database::open(bak_path.to_str().unwrap()).unwrap();
+        let subs = restored.list_subscriptions().unwrap();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].name, "WAL Channel");
+        drop(restored);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

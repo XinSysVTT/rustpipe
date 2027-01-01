@@ -22,6 +22,7 @@ import org.schabi.newpipe.extractor.stream.VideoStream;
 
 import javax.xml.parsers.DocumentBuilderFactory;
 import java.io.ByteArrayInputStream;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -53,6 +54,7 @@ public class Main {
     private static final Pattern CHANNEL_ID_PATTERN = Pattern.compile("/channel/(UC[a-zA-Z0-9_-]{22})");
 
     public static void main(String[] args) {
+        System.setOut(new PrintStream(System.out, true, StandardCharsets.UTF_8));
         if (args.length == 0) {
             printError("Usage: sidecar <ping|search|trending|stream|channel|feed|comments> [arg]");
             System.exit(1);
@@ -328,8 +330,14 @@ public class Main {
                 throw new IllegalStateException("RSS fetch failed with HTTP " + resp.code());
             }
             String xml = resp.body().string();
-            Document doc = DocumentBuilderFactory.newInstance()
-                    .newDocumentBuilder()
+            DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+            dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+            dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+            dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+            dbf.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+            dbf.setXIncludeAware(false);
+            dbf.setExpandEntityReferences(false);
+            Document doc = dbf.newDocumentBuilder()
                     .parse(new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)));
             doc.getDocumentElement().normalize();
 

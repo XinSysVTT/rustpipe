@@ -157,8 +157,12 @@ enum BgResult {
         failed: usize,
     },
     AddChannel(Result<Subscription, String>),
-    ChannelLoaded(Result<ChannelResponse, String>),
+    ChannelLoaded {
+        gen: u64,
+        result: Result<ChannelResponse, String>,
+    },
     VideoDetailLoaded {
+        gen: u64,
         url: String,
         result: Result<StreamResponse, String>,
     },
@@ -167,6 +171,7 @@ enum BgResult {
         result: Result<Vec<CommentItem>, String>,
     },
     PlayResolved {
+        gen: u64,
         url: String,
         title: String,
         uploader: String,
@@ -223,6 +228,8 @@ struct NewPipeApp {
     detail: Option<VideoDetailState>,
     channel_page: Option<ChannelPageState>,
     autoplay_next: bool,
+    nav_gen: u64,
+    play_gen: u64,
 
     // Embedded in-window mpv host, process, and IPC poller stop flag
     embed_host: Option<EmbeddedHost>,
@@ -305,6 +312,8 @@ impl NewPipeApp {
             detail: None,
             channel_page: None,
             autoplay_next: false,
+            nav_gen: 0,
+            play_gen: 0,
             embed_host: None,
             active_mpv: None,
             embedded_playing: false,
@@ -391,6 +400,7 @@ impl NewPipeApp {
     }
 
     fn stop_embedded_player(&mut self) {
+        self.play_gen = self.play_gen.wrapping_add(1);
         if let Some(flag) = self.ipc_stop.take() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -515,6 +525,41 @@ impl NewPipeApp {
     fn poll_bg(&mut self, ctx: &egui::Context) {
         self.thumbs.poll(ctx);
         let mut updated = false;
+
+        // Detect if embedded mpv exited unexpectedly so the UI never stays stuck on a dead player box
+        let mpv_exit = if let Some(child) = &mut self.active_mpv {
+            match child.try_wait() {
+                Ok(Some(status)) => Some(status),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(status) = mpv_exit {
+            self.active_mpv = None;
+            if let Some(flag) = self.ipc_stop.take() {
+                flag.store(true, Ordering::Relaxed);
+            }
+            self.embedded_playing = false;
+            self.player_pos = 0.0;
+            self.player_dur = 0.0;
+            self.player_paused = false;
+            self.player_buffering = false;
+            self.player_buffer_pct = 100;
+            if self.video_fullscreen {
+                self.video_fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            if let Some(host) = &mut self.embed_host {
+                host.hide();
+            }
+            if !status.success() {
+                self.status = format!("mpv exited unexpectedly ({status}). Click Play to retry.");
+            } else {
+                self.status = "Playback ended.".into();
+            }
+            updated = true;
+        }
         while let Ok(msg) = self.rx.try_recv() {
             updated = true;
             match msg {
@@ -592,21 +637,29 @@ impl NewPipeApp {
                     self.progress = None;
                     self.status = format!("Subscribe error: {e}");
                 }
-                BgResult::ChannelLoaded(Ok(info)) => {
+                BgResult::ChannelLoaded { gen, result } => {
+                    if gen != self.nav_gen {
+                        continue;
+                    }
                     self.busy = false;
                     self.progress = None;
-                    self.stop_embedded_player();
-                    self.detail = None;
-                    let name = info.name.clone().unwrap_or_else(|| "Channel".into());
-                    self.channel_page = Some(ChannelPageState { info });
-                    self.status = format!("Viewing channel: {name}");
+                    match result {
+                        Ok(info) => {
+                            self.stop_embedded_player();
+                            self.detail = None;
+                            let name = info.name.clone().unwrap_or_else(|| "Channel".into());
+                            self.channel_page = Some(ChannelPageState { info });
+                            self.status = format!("Viewing channel: {name}");
+                        }
+                        Err(e) => {
+                            self.status = format!("Channel load error: {e}");
+                        }
+                    }
                 }
-                BgResult::ChannelLoaded(Err(e)) => {
-                    self.busy = false;
-                    self.progress = None;
-                    self.status = format!("Channel load error: {e}");
-                }
-                BgResult::VideoDetailLoaded { url, result } => {
+                BgResult::VideoDetailLoaded { gen, url, result } => {
+                    if gen != self.nav_gen {
+                        continue;
+                    }
                     self.busy = false;
                     self.progress = None;
                     match result {
@@ -639,6 +692,7 @@ impl NewPipeApp {
                             }
                         }
                         Err(e) => {
+                            self.autoplay_next = false;
                             self.status = format!("Could not load video: {e}");
                         }
                     }
@@ -661,6 +715,7 @@ impl NewPipeApp {
                     }
                 }
                 BgResult::PlayResolved {
+                    gen,
                     url,
                     title,
                     uploader,
@@ -670,6 +725,9 @@ impl NewPipeApp {
                     resume_seconds,
                     result,
                 } => {
+                    if gen != self.play_gen {
+                        continue;
+                    }
                     self.busy = false;
                     self.progress = None;
                     match result {
@@ -690,6 +748,8 @@ impl NewPipeApp {
                                 audio_only,
                                 wid,
                                 resume_seconds,
+                                self.player_volume,
+                                self.player_muted,
                             ) {
                                 Ok(child) => {
                                     if embed && wid.is_some() {
@@ -835,25 +895,33 @@ impl NewPipeApp {
 
     fn open_video_detail(&mut self, url: String, title: &str) {
         self.stop_embedded_player();
+        self.nav_gen = self.nav_gen.wrapping_add(1);
+        let gen = self.nav_gen;
         self.busy = true;
         self.status = format!("Loading \"{title}\"...");
         let sidecar = self.sidecar.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
             let res = sidecar.resolve_stream(&url).map_err(|e| e.to_string());
-            let _ = tx.send(BgResult::VideoDetailLoaded { url, result: res });
+            let _ = tx.send(BgResult::VideoDetailLoaded {
+                gen,
+                url,
+                result: res,
+            });
         });
     }
 
     fn open_channel_page(&mut self, url: String, name: &str) {
         self.stop_embedded_player();
+        self.nav_gen = self.nav_gen.wrapping_add(1);
+        let gen = self.nav_gen;
         self.busy = true;
         self.status = format!("Loading channel \"{name}\"...");
         let sidecar = self.sidecar.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
             let res = sidecar.fetch_channel(&url).map_err(|e| e.to_string());
-            let _ = tx.send(BgResult::ChannelLoaded(res));
+            let _ = tx.send(BgResult::ChannelLoaded { gen, result: res });
         });
     }
 
@@ -902,12 +970,15 @@ impl NewPipeApp {
             .map(|s| s.url.clone());
         let resume_seconds = if from_start { 0 } else { d.resume_seconds };
 
+        self.play_gen = self.play_gen.wrapping_add(1);
+        let gen = self.play_gen;
         self.busy = true;
         self.status = format!("Preparing playback for \"{title}\"...");
         let tx = self.tx.clone();
         thread::spawn(move || {
             let res = pick_stream_urls(stream, pref, audio_lang.as_deref());
             let _ = tx.send(BgResult::PlayResolved {
+                gen,
                 url,
                 title,
                 uploader,
@@ -924,21 +995,43 @@ impl NewPipeApp {
         let Some(d) = &self.detail else { return };
         let title = d.stream.title.clone().unwrap_or_else(|| "video".into());
         let stream = d.stream.clone();
-        let pref = if audio_only {
-            QualityPref::AudioOnly
-        } else {
-            self.quality
-        };
         let audio_lang = Some(d.selected_audio_lang.clone());
-        let ext = if audio_only { "m4a" } else { "mp4" };
 
         self.busy = true;
         self.status = format!("Starting download for \"{title}\"...");
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let picked = pick_stream_urls(stream, pref, audio_lang.as_deref());
+            let picked: Result<String, String> = if audio_only {
+                pick_stream_urls(stream, QualityPref::AudioOnly, audio_lang.as_deref())
+                    .map(|(url, _)| url)
+            } else {
+                let mut muxed: Vec<extractor::StreamOption> = stream
+                    .video_streams
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|v| v.is_video_only == Some(false))
+                    .collect();
+                muxed.sort_by_key(|v| {
+                    let is_mp4 = v.url.contains("mime=video%2Fmp4");
+                    (
+                        std::cmp::Reverse(parse_res_height(v.resolution.as_deref())),
+                        std::cmp::Reverse(is_mp4),
+                    )
+                });
+                muxed
+                    .iter()
+                    .take(8)
+                    .find(|v| url_is_playable(&v.url))
+                    .or_else(|| muxed.first())
+                    .map(|v| v.url.clone())
+                    .ok_or_else(|| {
+                        "No progressive (muxed video+audio) stream available for download. Try downloading Audio only."
+                            .to_string()
+                    })
+            };
             match picked {
-                Ok((target_url, _)) => {
+                Ok(target_url) => {
+                    let ext = download::ext_from_url(&target_url, audio_only);
                     let t_clone = title.clone();
                     let tx_prog = tx.clone();
                     let res = download::download_stream(&target_url, &title, ext, |done, total| {
@@ -960,6 +1053,8 @@ impl NewPipeApp {
 
     fn quick_play(&mut self, url: String, title: String, uploader: String) {
         let (resume_seconds, _) = self.db.get_progress(&url);
+        self.play_gen = self.play_gen.wrapping_add(1);
+        let gen = self.play_gen;
         self.busy = true;
         self.status = format!("Resolving stream for \"{title}\"...");
         let sidecar = self.sidecar.clone();
@@ -971,6 +1066,7 @@ impl NewPipeApp {
                 .map_err(|e| e.to_string())
                 .and_then(|stream| pick_stream_urls(stream, pref, None));
             let _ = tx.send(BgResult::PlayResolved {
+                gen,
                 url,
                 title,
                 uploader,
@@ -987,6 +1083,8 @@ impl NewPipeApp {
         if query.trim().is_empty() {
             return;
         }
+        self.nav_gen = self.nav_gen.wrapping_add(1);
+        self.autoplay_next = false;
         self.busy = true;
         let filter = self.search_filter.as_arg().to_string();
         self.status = format!("Searching \"{query}\" ({})...", self.search_filter.label());
@@ -1819,6 +1917,8 @@ impl NewPipeApp {
         }
 
         if go_back {
+            self.nav_gen = self.nav_gen.wrapping_add(1);
+            self.autoplay_next = false;
             self.channel_page = None;
         }
         if let Some(u) = do_sub {
@@ -2654,6 +2754,8 @@ impl NewPipeApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
             self.stop_embedded_player();
+            self.nav_gen = self.nav_gen.wrapping_add(1);
+            self.autoplay_next = false;
             self.detail = None;
         }
         if let Some((audio_only, embed, from_start)) = do_play {
@@ -2716,8 +2818,12 @@ impl eframe::App for NewPipeApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             } else if self.detail.is_some() {
                 self.stop_embedded_player();
+                self.nav_gen = self.nav_gen.wrapping_add(1);
+                self.autoplay_next = false;
                 self.detail = None;
             } else if self.channel_page.is_some() {
+                self.nav_gen = self.nav_gen.wrapping_add(1);
+                self.autoplay_next = false;
                 self.channel_page = None;
             }
         }
@@ -2888,6 +2994,8 @@ impl eframe::App for NewPipeApp {
                     }
                 });
                 if clear_subpages {
+                    self.nav_gen = self.nav_gen.wrapping_add(1);
+                    self.autoplay_next = false;
                     self.detail = None;
                     self.channel_page = None;
                 }
@@ -3054,6 +3162,21 @@ impl eframe::App for NewPipeApp {
                                     .db
                                     .list_feed(self.hide_watched, self.selected_group.as_deref())
                                     .unwrap_or_default();
+                            }
+                            if !self.feed_items.is_empty()
+                                && ui
+                                    .button("Mark All Watched")
+                                    .on_hover_text("Mark all videos in the current feed/group as watched")
+                                    .clicked()
+                            {
+                                let _ = self
+                                    .db
+                                    .mark_all_feed_watched(self.selected_group.as_deref());
+                                self.feed_items = self
+                                    .db
+                                    .list_feed(self.hide_watched, self.selected_group.as_deref())
+                                    .unwrap_or_default();
+                                self.status = "Marked all feed items as watched.".into();
                             }
                             // Channel Group filter pills
                             if !self.groups.is_empty() {
@@ -3875,7 +3998,35 @@ impl eframe::App for NewPipeApp {
                         ui.add_space(8.0);
                         let mut to_open = None;
                         let mut to_remove = None;
+                        let mut play_all = false;
                         if let Some(pid) = self.selected_playlist {
+                            if !self.playlist_items.is_empty() {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !self.busy,
+                                            egui::Button::new(
+                                                egui::RichText::new("▶ Play All")
+                                                    .color(egui::Color32::WHITE)
+                                                    .strong(),
+                                            )
+                                            .fill(NEWPIPE_RED),
+                                        )
+                                        .clicked()
+                                    {
+                                        play_all = true;
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} videos",
+                                            self.playlist_items.len()
+                                        ))
+                                        .color(NP_TEXT_MUTED)
+                                        .size(12.0),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                            }
                             egui::ScrollArea::vertical().show(ui, |ui| {
                                 for item in &self.playlist_items {
                                     let tex = self.thumbs.get_or_request(&item.stream_url);
@@ -3907,7 +4058,21 @@ impl eframe::App for NewPipeApp {
                                 .color(NP_TEXT_MUTED),
                             );
                         }
-                        if let Some((u, t)) = to_open {
+                        if play_all {
+                            let items = self.playlist_items.clone();
+                            if let Some((first, rest)) = items.split_first() {
+                                self.queue.clear();
+                                for r in rest {
+                                    self.queue.push_back(QueueEntry {
+                                        url: r.stream_url.clone(),
+                                        title: r.title.clone(),
+                                        uploader: r.uploader.clone(),
+                                    });
+                                }
+                                self.autoplay_next = true;
+                                self.open_video_detail(first.stream_url.clone(), &first.title);
+                            }
+                        } else if let Some((u, t)) = to_open {
                             self.open_video_detail(u, &t);
                         }
                         if let Some((pid, u)) = to_remove {
@@ -4109,9 +4274,8 @@ impl eframe::App for NewPipeApp {
                                 )
                                 .clicked()
                             {
-                                let src = paths::db_path();
                                 let dst = download::downloads_dir().join("rustpipe-backup.db");
-                                match std::fs::copy(&src, &dst) {
+                                match self.db.backup_to(&dst) {
                                     Ok(_) => {
                                         self.status =
                                             format!("Backup saved to {}", dst.display());
@@ -4122,18 +4286,34 @@ impl eframe::App for NewPipeApp {
                             if ui.button("Restore Backup…").clicked() {
                                 if let Some(picked) = file_dialog::pick_db_file() {
                                     let dst = paths::db_path();
+                                    let wal = dst.with_file_name("rustpipe.db-wal");
+                                    let shm = dst.with_file_name("rustpipe.db-shm");
+                                    // Close the live DB handle before removing WAL/SHM sidecars and overwriting
+                                    self.db = Database::open(":memory:")
+                                        .expect("Failed to open temporary database");
+                                    let _ = std::fs::remove_file(&wal);
+                                    let _ = std::fs::remove_file(&shm);
                                     match std::fs::copy(&picked, &dst) {
-                                        Ok(_) => {
-                                            if let Ok(new_db) =
-                                                Database::open(&dst.to_string_lossy())
-                                            {
+                                        Ok(_) => match Database::open(&dst.to_string_lossy()) {
+                                            Ok(new_db) => {
                                                 self.db = new_db;
                                                 self.reload_all();
                                                 self.status =
                                                     "Backup restored successfully!".into();
                                             }
+                                            Err(e) => {
+                                                self.status =
+                                                    format!("Restore reopen failed: {e}");
+                                            }
+                                        },
+                                        Err(e) => {
+                                            if let Ok(existing) =
+                                                Database::open(&dst.to_string_lossy())
+                                            {
+                                                self.db = existing;
+                                            }
+                                            self.status = format!("Restore failed: {e}");
                                         }
-                                        Err(e) => self.status = format!("Restore failed: {e}"),
                                     }
                                 }
                             }

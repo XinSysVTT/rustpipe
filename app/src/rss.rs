@@ -121,3 +121,28 @@ fn parse_iso8601_utc(s: &str) -> Option<i64> {
     let days = era * 146097 + doe - 719468;
     Some(days * 86400 + hour * 3600 + min * 60 + sec)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_channel_id_parses_standard_urls() {
+        assert_eq!(
+            extract_channel_id("https://www.youtube.com/channel/UC8butISFwT-Wl7EV0hUK0BQ"),
+            Some("UC8butISFwT-Wl7EV0hUK0BQ")
+        );
+        assert_eq!(
+            extract_channel_id("https://www.youtube.com/channel/UC8butISFwT-Wl7EV0hUK0BQ/videos?view=0"),
+            Some("UC8butISFwT-Wl7EV0hUK0BQ")
+        );
+        assert_eq!(extract_channel_id("https://www.youtube.com/@Fireship"), None);
+    }
+
+    #[test]
+    fn parse_iso8601_utc_handles_known_epochs() {
+        assert_eq!(parse_iso8601_utc("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso8601_utc("2026-12-28T15:04:05+00:00"), Some(1798470245));
+        assert_eq!(parse_iso8601_utc("invalid"), None);
+    }
+}

@@ -234,7 +234,10 @@ impl NewPipeSidecar {
 
     fn run_cmd(&self, args: &[&str]) -> Result<String> {
         let mut cmd = Command::new(&self.java_path);
-        cmd.arg("-jar").arg(&self.jar_path).args(args);
+        cmd.arg("-Dfile.encoding=UTF-8")
+            .arg("-jar")
+            .arg(&self.jar_path)
+            .args(args);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
         let output = cmd.output().with_context(|| {
@@ -324,5 +327,35 @@ impl Extractor for NewPipeSidecar {
             );
         }
         Ok(resp.comments.unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn audio(track_type: Option<&str>, locale: Option<&str>, name: Option<&str>) -> AudioOption {
+        AudioOption {
+            url: "https://example.com/a".into(),
+            bitrate: Some(128),
+            track_name: name.map(|s| s.to_string()),
+            locale: locale.map(|s| s.to_string()),
+            track_type: track_type.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn audio_option_distinguishes_original_vs_dubbed() {
+        let orig = audio(Some("ORIGINAL"), Some("en-US"), Some("English original"));
+        assert!(orig.is_original());
+        assert_eq!(orig.language_key(), "Original (English original)");
+
+        let untagged = audio(Some(""), Some(""), Some(""));
+        assert!(untagged.is_original());
+        assert_eq!(untagged.language_key(), "Original");
+
+        let dubbed = audio(Some("DUBBED"), Some("de"), Some("German"));
+        assert!(!dubbed.is_original());
+        assert_eq!(dubbed.language_key(), "German");
     }
 }
