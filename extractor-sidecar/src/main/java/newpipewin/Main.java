@@ -261,6 +261,7 @@ public class Main {
                 .replace("&gt;", ">")
                 .replace("&quot;", "\"")
                 .replace("&#39;", "'")
+                .replace("&apos;", "'")
                 .trim();
     }
 
