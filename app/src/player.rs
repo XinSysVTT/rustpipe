@@ -106,8 +106,15 @@ pub fn play_in_mpv(
         cmd.arg(format!("--start={start_seconds}"));
     }
     if let Some(hwnd) = wid {
+        // Use gpu-next (mpv's default VO since 0.41) instead of the legacy gpu VO:
+        // the legacy VO with copy-mode hardware decoding skips HDR tone mapping,
+        // which renders HDR10 content super bright / washed out on SDR displays and
+        // does not re-evaluate tone mapping when the display changes mid-playback
+        // (see mpv-player/mpv#15498). gpu-next tone-maps HDR->SDR correctly by
+        // default (--tone-mapping=auto) and adapts to monitor switches; it renders
+        // into an embedded --wid window just like the legacy VO.
         cmd.arg(format!("--wid={hwnd}"))
-            .arg("--vo=gpu")
+            .arg("--vo=gpu-next")
             .arg("--hwdec=auto-safe")
             .arg("--keep-open=yes")
             .arg("--osc=no");
