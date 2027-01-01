@@ -225,6 +225,7 @@ struct NewPipeApp {
     player_paused: bool,
     player_buffering: bool,
     player_buffer_pct: i64,
+    video_fullscreen: bool,
     player_volume: f32,
     player_muted: bool,
     player_speed: f32,
@@ -302,6 +303,7 @@ impl NewPipeApp {
             player_paused: false,
             player_buffering: false,
             player_buffer_pct: 100,
+            video_fullscreen: false,
             player_muted: false,
             player_speed: 1.0,
             tx,
@@ -389,6 +391,7 @@ impl NewPipeApp {
         self.player_paused = false;
         self.player_buffering = false;
         self.player_buffer_pct = 100;
+        self.video_fullscreen = false;
         if let Some(host) = &mut self.embed_host {
             host.hide();
         }
@@ -1782,6 +1785,16 @@ impl NewPipeApp {
         let active_pl = self.selected_playlist;
         let busy = self.busy;
         let is_embedded_playing = self.embedded_playing;
+        let mut toggle_fs = false;
+        if self.video_fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            toggle_fs = true;
+        }
+        if is_embedded_playing
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|i| i.key_pressed(egui::Key::F))
+        {
+            toggle_fs = true;
+        }
         let detail_subbed_url = self.detail.as_ref().and_then(|d| {
             let up_url = d.stream.uploader_url.as_deref().unwrap_or("");
             let up_name = d.stream.uploader.as_deref().unwrap_or("");
@@ -1793,24 +1806,33 @@ impl NewPipeApp {
             let title = d.stream.title.clone().unwrap_or_else(|| "Untitled".into());
             let uploader = d.stream.uploader.clone().unwrap_or_default();
             let dur = fmt_duration(d.stream.duration);
+            let is_fs = self.video_fullscreen && is_embedded_playing;
 
-            ui.horizontal(|ui| {
-                if ui.button("← Back").clicked() {
-                    go_back = true;
-                }
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(&title)
-                        .color(egui::Color32::WHITE)
-                        .strong()
-                        .size(18.0),
-                );
-            });
-            ui.add_space(10.0);
+            if !is_fs {
+                ui.horizontal(|ui| {
+                    if ui.button("← Back").clicked() {
+                        go_back = true;
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(&title)
+                            .color(egui::Color32::WHITE)
+                            .strong()
+                            .size(18.0),
+                    );
+                });
+                ui.add_space(10.0);
+            }
 
             ui.horizontal_top(|ui| {
-                let player_w = 576.0_f32;
-                let player_h = 324.0_f32;
+                let (player_w, player_h) = if is_fs {
+                    (
+                        ui.available_width().max(320.0),
+                        (ui.available_height() - 62.0).max(200.0),
+                    )
+                } else {
+                    (576.0_f32, 324.0_f32)
+                };
                 let player_size = egui::vec2(player_w, player_h);
 
                 // Seamless NewPipe-style player unit: 16:9 video + attached red seekbar & controls
@@ -2019,12 +2041,13 @@ impl NewPipeApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if is_embedded_playing {
+                                            let fs_lbl = if is_fs { "Exit ⛶" } else { "⛶" };
                                             if ui
-                                                .small_button("⛶")
-                                                .on_hover_text("Fullscreen")
+                                                .small_button(fs_lbl)
+                                                .on_hover_text("Toggle Fullscreen (F / Esc)")
                                                 .clicked()
                                             {
-                                                thread::spawn(mpv_ipc::toggle_fullscreen);
+                                                toggle_fs = true;
                                             }
                                         }
                                         egui::ComboBox::from_id_salt("speed_combo")
@@ -2072,6 +2095,7 @@ impl NewPipeApp {
                         });
                 });
 
+                if !is_fs {
                 ui.add_space(14.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
@@ -2261,13 +2285,15 @@ impl NewPipeApp {
                     });
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("Double-click video for fullscreen • Downloads save to Downloads\\RustPipe")
+                        egui::RichText::new("Press F for fullscreen • Downloads save to Downloads\\RustPipe")
                             .color(NP_TEXT_MUTED)
                             .size(11.0),
                     );
                 });
+                }
             });
 
+            if !is_fs {
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut d.detail_tab, DetailTab::Description, "DESCRIPTION");
@@ -2421,6 +2447,12 @@ impl NewPipeApp {
                     }
                 }
             });
+            }
+        }
+
+        if toggle_fs {
+            self.video_fullscreen = !self.video_fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.video_fullscreen));
         }
 
         if let Some(rect) = player_rect_opt {
@@ -2438,9 +2470,17 @@ impl NewPipeApp {
         }
 
         if do_stop {
+            if self.video_fullscreen {
+                self.video_fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
             self.stop_embedded_player();
         }
         if go_back {
+            if self.video_fullscreen {
+                self.video_fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
             self.stop_embedded_player();
             self.detail = None;
         }
@@ -2493,7 +2533,10 @@ impl eframe::App for NewPipeApp {
             self.stop_embedded_player();
         }
 
-        // Signature NewPipe red top app bar
+        let in_video_fs = self.video_fullscreen && self.embedded_playing && self.detail.is_some();
+
+        // Signature NewPipe red top app bar (hidden during fullscreen video playback)
+        if !in_video_fs {
         egui::TopBottomPanel::top("nav")
             .frame(
                 egui::Frame::none()
@@ -2702,8 +2745,10 @@ impl eframe::App for NewPipeApp {
                     });
                 });
             });
+        }
 
         // Update notification banner if a newer GitHub Release is available
+        if !in_video_fs {
         if let Some(upd) = self.available_update.clone() {
             let mut dismiss = false;
             egui::TopBottomPanel::top("update_banner")
@@ -2745,12 +2790,17 @@ impl eframe::App for NewPipeApp {
                 self.available_update = None;
             }
         }
+        }
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(NP_BG)
-                    .inner_margin(egui::Margin::same(14.0)),
+                    .fill(if in_video_fs { egui::Color32::BLACK } else { NP_BG })
+                    .inner_margin(if in_video_fs {
+                        egui::Margin::ZERO
+                    } else {
+                        egui::Margin::same(14.0)
+                    }),
             )
             .show(ctx, |ui| {
                 if self.detail.is_some() {
