@@ -195,6 +195,12 @@ enum BgResult {
         category: String,
     },
     UpdateAvailable(UpdateInfo),
+    ManualUpdateCheck(Option<UpdateInfo>),
+    UpdateInstallProgress {
+        done_mb: f32,
+        total_mb: f32,
+    },
+    UpdateInstallReady(Result<(), String>),
 }
 
 struct NewPipeApp {
@@ -771,6 +777,40 @@ impl NewPipeApp {
                 }
                 BgResult::UpdateAvailable(info) => {
                     self.available_update = Some(info);
+                }
+                BgResult::ManualUpdateCheck(opt) => {
+                    self.busy = false;
+                    self.progress = None;
+                    match opt {
+                        Some(info) => {
+                            self.status = format!("Update {} available!", info.version);
+                            self.available_update = Some(info);
+                        }
+                        None => {
+                            self.status = format!(
+                                "You are on the latest version (v{}).",
+                                updater::CURRENT_VERSION
+                            );
+                        }
+                    }
+                }
+                BgResult::UpdateInstallProgress { done_mb, total_mb } => {
+                    if total_mb > 0.0 {
+                        self.progress = Some(((done_mb * 10.0) as usize, (total_mb * 10.0) as usize));
+                        self.status =
+                            format!("Downloading update: {done_mb:.1} / {total_mb:.1} MB");
+                    } else {
+                        self.status = format!("Downloading update: {done_mb:.1} MB");
+                    }
+                }
+                BgResult::UpdateInstallReady(Ok(())) => {
+                    self.stop_embedded_player();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                BgResult::UpdateInstallReady(Err(e)) => {
+                    self.busy = false;
+                    self.progress = None;
+                    self.status = format!("Update failed: {e}");
                 }
             }
         }
@@ -2900,7 +2940,39 @@ impl eframe::App for NewPipeApp {
                             .color(egui::Color32::from_rgb(0xFF, 0xD2, 0x6A))
                             .strong(),
                         );
-                        if ui
+                        if let Some(zip_url) = upd.zip_url.clone() {
+                            if ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::Button::new(
+                                        egui::RichText::new("Install Update")
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(NEWPIPE_RED),
+                                )
+                                .clicked()
+                            {
+                                self.busy = true;
+                                self.status = format!("Downloading RustPipe {}...", upd.version);
+                                let tx = self.tx.clone();
+                                thread::spawn(move || {
+                                    let tx_prog = tx.clone();
+                                    let res = updater::download_and_apply_update(
+                                        &zip_url,
+                                        |done, total| {
+                                            let _ = tx_prog.send(BgResult::UpdateInstallProgress {
+                                                done_mb: done as f32 / (1024.0 * 1024.0),
+                                                total_mb: total as f32 / (1024.0 * 1024.0),
+                                            });
+                                        },
+                                    );
+                                    let _ = tx.send(BgResult::UpdateInstallReady(res));
+                                });
+                            }
+                            if ui.button("Release Page").clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(&upd.url));
+                            }
+                        } else if ui
                             .add(
                                 egui::Button::new(
                                     egui::RichText::new("Download Update")
@@ -3910,15 +3982,32 @@ impl eframe::App for NewPipeApp {
                             };
                             changed = true;
                         }
-                        if ui
-                            .checkbox(
-                                &mut self.settings.check_updates_on_startup,
-                                "Check GitHub Releases for updates on startup",
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.settings.check_updates_on_startup,
+                                    "Check GitHub Releases for updates on startup",
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::Button::new("Check for Updates Now"),
+                                )
+                                .clicked()
+                            {
+                                self.busy = true;
+                                self.status = "Checking GitHub Releases for updates...".into();
+                                let tx = self.tx.clone();
+                                thread::spawn(move || {
+                                    let info = updater::check_for_update();
+                                    let _ = tx.send(BgResult::ManualUpdateCheck(info));
+                                });
+                            }
+                        });
 
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {

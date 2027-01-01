@@ -21,7 +21,7 @@ impl Default for AppSettings {
             default_quality: "1080p".to_string(),
             default_view_list: false,
             sponsorblock_enabled: true,
-            check_updates_on_startup: true,
+            check_updates_on_startup: false,
             default_volume: 100.0,
         }
     }
