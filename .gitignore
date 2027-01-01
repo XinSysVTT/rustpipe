@@ -1,0 +1,20 @@
+# Portable toolchains & packaged release output
+tools/
+dist/
+
+# Rust build artifacts
+app/target/
+
+# Java / Gradle build artifacts
+extractor-sidecar/build/
+extractor-sidecar/.gradle/
+.gradle/
+
+# Local runtime state & caches
+*.db
+*.db-wal
+*.db-shm
+thumb_cache/
+downloads/
+subscriptions.json
+*.log
