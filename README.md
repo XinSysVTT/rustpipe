@@ -8,11 +8,11 @@ A fast, **native Windows YouTube desktop client** written in **Rust** (`eframe`/
 
 ## Screenshots
 
-| What's New Feed (Grid View) | Video Detail Page (Embedded Player, Audio & Subtitles) |
+| What's New Feed (Grid View) | In-Window Embedded Playback (`mpv --wid`) |
 | :---: | :---: |
-| ![Feed](docs/screenshots/rustpipe-feed.png) | ![Video Detail](docs/screenshots/rustpipe-video-detail.png) |
-| **Subscriptions, Groups & JSON Import** | **Trending** |
-| ![Subscriptions](docs/screenshots/rustpipe-subscriptions.png) | ![Trending](docs/screenshots/rustpipe-trending.png) |
+| ![Feed](docs/screenshots/rustpipe-feed.png) | ![Live Playback](docs/screenshots/rustpipe-playback.png) |
+| **Video Detail Page (Audio, Subtitles, Downloads)** | **Subscriptions, Groups & JSON Import** |
+| ![Video Detail](docs/screenshots/rustpipe-video-detail.png) | ![Subscriptions](docs/screenshots/rustpipe-subscriptions.png) |
 
 ---
 

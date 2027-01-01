@@ -194,6 +194,7 @@ struct NewPipeApp {
     // Active sub-pages
     detail: Option<VideoDetailState>,
     channel_page: Option<ChannelPageState>,
+    autoplay_next: bool,
 
     // Embedded in-window mpv host, process, and IPC poller stop flag
     embed_host: Option<EmbeddedHost>,
@@ -257,6 +258,7 @@ impl NewPipeApp {
             available_update: None,
             detail: None,
             channel_page: None,
+            autoplay_next: false,
             embed_host: None,
             active_mpv: None,
             embedded_playing: false,
@@ -309,6 +311,10 @@ impl NewPipeApp {
                         _ => app.tab = Tab::Feed,
                     }
                     i += 2;
+                }
+                "--autoplay" => {
+                    app.autoplay_next = true;
+                    i += 1;
                 }
                 _ => i += 1,
             }
@@ -534,6 +540,10 @@ impl NewPipeApp {
                                 resume_seconds,
                             });
                             self.status = format!("Loaded: {title}");
+                            if self.autoplay_next {
+                                self.autoplay_next = false;
+                                self.play_from_detail(false, true, false);
+                            }
                         }
                         Err(e) => {
                             self.status = format!("Could not load video: {e}");
