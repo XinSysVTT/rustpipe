@@ -38,7 +38,40 @@ pub fn get_duration() -> Option<f64> {
     v.get("data")?.as_f64()
 }
 
+pub fn get_paused() -> Option<bool> {
+    let v = send_ipc_json(r#"{"command":["get_property","pause"]}"#)?;
+    v.get("data")?.as_bool()
+}
+
 pub fn seek_absolute(seconds: f64) {
     let cmd = format!(r#"{{"command":["seek",{seconds:.2},"absolute"]}}"#);
     let _ = send_ipc_json(&cmd);
+}
+
+pub fn seek_relative(seconds: f64) {
+    let cmd = format!(r#"{{"command":["seek",{seconds:.2},"relative"]}}"#);
+    let _ = send_ipc_json(&cmd);
+}
+
+pub fn toggle_pause() {
+    let _ = send_ipc_json(r#"{"command":["cycle","pause"]}"#);
+}
+
+pub fn set_volume(volume: f32) {
+    let v = volume.clamp(0.0, 130.0);
+    let cmd = format!(r#"{{"command":["set_property","volume",{v:.1}]}}"#);
+    let _ = send_ipc_json(&cmd);
+}
+
+pub fn toggle_mute() {
+    let _ = send_ipc_json(r#"{"command":["cycle","mute"]}"#);
+}
+
+pub fn set_speed(speed: f32) {
+    let cmd = format!(r#"{{"command":["set_property","speed",{speed:.2}]}}"#);
+    let _ = send_ipc_json(&cmd);
+}
+
+pub fn toggle_fullscreen() {
+    let _ = send_ipc_json(r#"{"command":["cycle","fullscreen"]}"#);
 }

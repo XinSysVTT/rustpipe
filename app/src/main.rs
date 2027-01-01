@@ -171,6 +171,7 @@ enum BgResult {
         url: String,
         pos: i64,
         duration: i64,
+        paused: bool,
     },
     SponsorSkipped {
         category: String,
@@ -201,6 +202,12 @@ struct NewPipeApp {
     active_mpv: Option<Child>,
     embedded_playing: bool,
     ipc_stop: Option<Arc<AtomicBool>>,
+    player_pos: f64,
+    player_dur: f64,
+    player_paused: bool,
+    player_volume: f32,
+    player_muted: bool,
+    player_speed: f32,
 
     tx: Sender<BgResult>,
     rx: Receiver<BgResult>,
@@ -263,6 +270,12 @@ impl NewPipeApp {
             active_mpv: None,
             embedded_playing: false,
             ipc_stop: None,
+            player_pos: 0.0,
+            player_dur: 0.0,
+            player_paused: false,
+            player_volume: 100.0,
+            player_muted: false,
+            player_speed: 1.0,
             tx,
             rx,
             search_query: String::new(),
@@ -392,10 +405,12 @@ impl NewPipeApp {
 
             while !stop.load(Ordering::Relaxed) {
                 if let (Some(pos), Some(dur)) = (mpv_ipc::get_time_pos(), mpv_ipc::get_duration()) {
+                    let paused = mpv_ipc::get_paused().unwrap_or(false);
                     let _ = tx.send(BgResult::PlaybackProgress {
                         url: url.clone(),
                         pos: pos.round() as i64,
                         duration: dur.round() as i64,
+                        paused,
                     });
 
                     if sb_enabled {
@@ -414,7 +429,7 @@ impl NewPipeApp {
                         }
                     }
                 }
-                thread::sleep(Duration::from_millis(1500));
+                thread::sleep(Duration::from_millis(600));
             }
         });
     }
@@ -653,7 +668,15 @@ impl NewPipeApp {
                     self.progress = None;
                     self.status = format!("Download failed: {e}");
                 }
-                BgResult::PlaybackProgress { url, pos, duration } => {
+                BgResult::PlaybackProgress {
+                    url,
+                    pos,
+                    duration,
+                    paused,
+                } => {
+                    self.player_pos = pos as f64;
+                    self.player_dur = duration as f64;
+                    self.player_paused = paused;
                     if duration > 0 && pos > 0 {
                         let _ = self.db.save_progress(&url, pos, duration);
                         if let Some(d) = &mut self.detail {
@@ -1645,19 +1668,227 @@ impl NewPipeApp {
             ui.add_space(10.0);
 
             ui.horizontal_top(|ui| {
-                let player_size = egui::vec2(544.0, 306.0);
-                if is_embedded_playing {
-                    let (rect, _) = ui.allocate_exact_size(player_size, egui::Sense::hover());
-                    ui.painter()
-                        .rect_filled(rect, egui::Rounding::same(4.0), egui::Color32::BLACK);
-                    player_rect_opt = Some(rect);
-                } else {
-                    let thumb_resp = paint_thumbnail(ui, player_size, tex, &dur, 0.0);
-                    player_rect_opt = Some(thumb_resp.rect);
-                    if thumb_resp.clicked() && !busy {
-                        do_play = Some((false, true, false));
+                let player_w = 576.0_f32;
+                let player_h = 324.0_f32;
+                let player_size = egui::vec2(player_w, player_h);
+
+                // Seamless NewPipe-style player unit: 16:9 video + attached red seekbar & controls
+                ui.vertical(|ui| {
+                    ui.set_width(player_w);
+                    if is_embedded_playing {
+                        let (rect, _) = ui.allocate_exact_size(player_size, egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(rect, egui::Rounding::ZERO, egui::Color32::BLACK);
+                        player_rect_opt = Some(rect);
+                    } else {
+                        let thumb_resp = paint_thumbnail(ui, player_size, tex, &dur, 0.0);
+                        player_rect_opt = Some(thumb_resp.rect);
+                        if thumb_resp.clicked() && !busy {
+                            do_play = Some((false, true, false));
+                        }
                     }
-                }
+
+                    // Attached NewPipe playback control bar directly under video
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(0x12, 0x12, 0x12))
+                        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.set_width(player_w - 16.0);
+                            let total_dur = if self.player_dur > 0.0 {
+                                self.player_dur
+                            } else {
+                                d.stream.duration.unwrap_or(0).max(0) as f64
+                            };
+                            let cur_pos = if is_embedded_playing {
+                                self.player_pos
+                            } else {
+                                d.resume_seconds as f64
+                            };
+
+                            // Interactive NewPipe red seekbar
+                            let (bar_rect, bar_resp) = ui.allocate_exact_size(
+                                egui::vec2(player_w - 16.0, 12.0),
+                                egui::Sense::click_and_drag(),
+                            );
+                            let track_y = bar_rect.center().y;
+                            let track_rect = egui::Rect::from_min_max(
+                                egui::pos2(bar_rect.left(), track_y - 2.5),
+                                egui::pos2(bar_rect.right(), track_y + 2.5),
+                            );
+                            ui.painter().rect_filled(
+                                track_rect,
+                                egui::Rounding::same(2.0),
+                                egui::Color32::from_rgb(0x44, 0x44, 0x44),
+                            );
+                            let frac = if total_dur > 0.0 {
+                                (cur_pos / total_dur).clamp(0.0, 1.0) as f32
+                            } else {
+                                0.0
+                            };
+                            let fill_x = track_rect.left() + track_rect.width() * frac;
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    track_rect.left_top(),
+                                    egui::pos2(fill_x, track_rect.bottom()),
+                                ),
+                                egui::Rounding::same(2.0),
+                                NEWPIPE_RED,
+                            );
+                            ui.painter().circle_filled(
+                                egui::pos2(fill_x, track_y),
+                                if bar_resp.hovered() || bar_resp.dragged() {
+                                    6.0
+                                } else {
+                                    4.5
+                                },
+                                NEWPIPE_RED,
+                            );
+                            if (bar_resp.clicked() || bar_resp.dragged())
+                                && is_embedded_playing
+                                && total_dur > 0.0
+                            {
+                                if let Some(ptr) = bar_resp.interact_pointer_pos() {
+                                    let f = ((ptr.x - track_rect.left()) / track_rect.width())
+                                        .clamp(0.0, 1.0)
+                                        as f64;
+                                    let target = f * total_dur;
+                                    self.player_pos = target;
+                                    thread::spawn(move || mpv_ipc::seek_absolute(target));
+                                }
+                            }
+
+                            ui.add_space(4.0);
+                            // Transport buttons + Time + Volume + Speed + Fullscreen
+                            ui.horizontal(|ui| {
+                                if is_embedded_playing {
+                                    if ui
+                                        .small_button("⏪ 10s")
+                                        .on_hover_text("Rewind 10s")
+                                        .clicked()
+                                    {
+                                        thread::spawn(|| mpv_ipc::seek_relative(-10.0));
+                                    }
+                                    let pp_lbl = if self.player_paused {
+                                        "▶ Play"
+                                    } else {
+                                        "⏸ Pause"
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(pp_lbl)
+                                                    .color(egui::Color32::WHITE)
+                                                    .strong(),
+                                            )
+                                            .fill(NEWPIPE_RED),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.player_paused = !self.player_paused;
+                                        thread::spawn(mpv_ipc::toggle_pause);
+                                    }
+                                    if ui
+                                        .small_button("10s ⏩")
+                                        .on_hover_text("Forward 10s")
+                                        .clicked()
+                                    {
+                                        thread::spawn(|| mpv_ipc::seek_relative(10.0));
+                                    }
+                                    if ui
+                                        .small_button("■")
+                                        .on_hover_text("Stop playback")
+                                        .clicked()
+                                    {
+                                        do_stop = true;
+                                    }
+                                } else if ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new(
+                                            egui::RichText::new("▶ Play")
+                                                .color(egui::Color32::WHITE)
+                                                .strong(),
+                                        )
+                                        .fill(NEWPIPE_RED),
+                                    )
+                                    .clicked()
+                                {
+                                    do_play = Some((false, true, false));
+                                }
+
+                                ui.add_space(6.0);
+                                let pos_txt = if cur_pos > 0.0 {
+                                    fmt_duration(Some(cur_pos as i64))
+                                } else {
+                                    "0:00".into()
+                                };
+                                let dur_txt = if total_dur > 0.0 {
+                                    fmt_duration(Some(total_dur as i64))
+                                } else {
+                                    "0:00".into()
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!("{pos_txt} / {dur_txt}"))
+                                        .color(NP_TEXT_MUTED)
+                                        .size(11.5),
+                                );
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if is_embedded_playing {
+                                            if ui
+                                                .small_button("⛶")
+                                                .on_hover_text("Fullscreen")
+                                                .clicked()
+                                            {
+                                                thread::spawn(mpv_ipc::toggle_fullscreen);
+                                            }
+                                        }
+                                        egui::ComboBox::from_id_salt("speed_combo")
+                                            .selected_text(format!("{}x", self.player_speed))
+                                            .width(48.0)
+                                            .show_ui(ui, |ui| {
+                                                for sp in [0.5_f32, 0.75, 1.0, 1.25, 1.5, 2.0] {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.player_speed,
+                                                            sp,
+                                                            format!("{sp}x"),
+                                                        )
+                                                        .clicked()
+                                                        && is_embedded_playing
+                                                    {
+                                                        thread::spawn(move || {
+                                                            mpv_ipc::set_speed(sp)
+                                                        });
+                                                    }
+                                                }
+                                            });
+                                        let vol_resp = ui.add(
+                                            egui::Slider::new(&mut self.player_volume, 0.0..=100.0)
+                                                .show_value(false)
+                                                .trailing_fill(true),
+                                        );
+                                        if vol_resp.changed() && is_embedded_playing {
+                                            let v = self.player_volume;
+                                            thread::spawn(move || mpv_ipc::set_volume(v));
+                                        }
+                                        let mute_lbl = if self.player_muted { "🔇" } else { "🔊" };
+                                        if ui
+                                            .small_button(mute_lbl)
+                                            .on_hover_text("Mute / Unmute")
+                                            .clicked()
+                                            && is_embedded_playing
+                                        {
+                                            self.player_muted = !self.player_muted;
+                                            thread::spawn(mpv_ipc::toggle_mute);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                });
 
                 ui.add_space(14.0);
                 ui.vertical(|ui| {
