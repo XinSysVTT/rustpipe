@@ -2,7 +2,17 @@
 
 A fast, **native Windows YouTube desktop client** written in **Rust** (`eframe`/`egui` + bundled `SQLite`) powered by a swappable **`NewPipeExtractor`** Java sidecar and **embedded in-window `mpv`** playback — **no Android emulation, no Electron, no Google account required**.
 
-![RustPipe Feed Screenshot](docs/screenshots/rustpipe-feed.png)
+![RustPipe Walkthrough](docs/screenshots/rustpipe-demo.gif)
+
+---
+
+## Screenshots
+
+| What's New Feed (Grid View) | Video Detail Page (Embedded Player, Audio & Subtitles) |
+| :---: | :---: |
+| ![Feed](docs/screenshots/rustpipe-feed.png) | ![Video Detail](docs/screenshots/rustpipe-video-detail.png) |
+| **Subscriptions, Groups & JSON Import** | **Trending** |
+| ![Subscriptions](docs/screenshots/rustpipe-subscriptions.png) | ![Trending](docs/screenshots/rustpipe-trending.png) |
 
 ---
 

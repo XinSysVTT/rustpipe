@@ -285,6 +285,34 @@ impl NewPipeApp {
             history_items: Vec::new(),
         };
         app.reload_all();
+        // Optional CLI launch args: --open-video <url> or --open-tab <trending|subscriptions|search|queue|playlists|history>
+        let cli_args: Vec<String> = std::env::args().collect();
+        let mut i = 1;
+        while i < cli_args.len() {
+            match cli_args[i].as_str() {
+                "--open-video" if i + 1 < cli_args.len() => {
+                    let url = cli_args[i + 1].clone();
+                    app.open_video_detail(url, "video");
+                    i += 2;
+                }
+                "--open-tab" if i + 1 < cli_args.len() => {
+                    match cli_args[i + 1].to_lowercase().as_str() {
+                        "trending" => {
+                            app.tab = Tab::Trending;
+                            app.start_load_trending();
+                        }
+                        "subscriptions" => app.tab = Tab::Subscriptions,
+                        "search" => app.tab = Tab::Search,
+                        "queue" => app.tab = Tab::Queue,
+                        "playlists" => app.tab = Tab::Playlists,
+                        "history" => app.tab = Tab::History,
+                        _ => app.tab = Tab::Feed,
+                    }
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
         // Check GitHub Releases for updates in the background
         let tx_upd = app.tx.clone();
         thread::spawn(move || {
