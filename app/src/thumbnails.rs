@@ -1,7 +1,6 @@
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 
@@ -47,7 +46,7 @@ impl ThumbnailCache {
     pub fn new() -> Self {
         let (req_tx, req_rx) = channel::<String>();
         let (res_tx, res_rx) = channel::<LoadedThumb>();
-        let cache_dir = PathBuf::from("thumb_cache");
+        let cache_dir = crate::paths::thumb_cache_dir();
         let _ = fs::create_dir_all(&cache_dir);
 
         // Spawn 4 worker threads sharing the request queue via Arc<Mutex<Receiver>>

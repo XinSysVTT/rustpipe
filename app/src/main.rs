@@ -7,6 +7,7 @@ mod extractor;
 mod file_dialog;
 mod mpv_ipc;
 mod newpipe_import;
+mod paths;
 mod player;
 mod rss;
 mod sponsorblock;
@@ -238,7 +239,9 @@ struct NewPipeApp {
 
 impl NewPipeApp {
     fn new() -> Self {
-        let db = Database::open("newpipe_win.db").expect("Failed to open SQLite database");
+        let db_file = paths::db_path();
+        let db = Database::open(&db_file.to_string_lossy())
+            .expect("Failed to open SQLite database");
         let (tx, rx) = channel();
         let mut app = Self {
             tab: Tab::Feed,
