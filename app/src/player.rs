@@ -102,6 +102,8 @@ pub fn play_in_mpv(
     }
     if let Some(hwnd) = wid {
         cmd.arg(format!("--wid={hwnd}"))
+            .arg("--vo=gpu")
+            .arg("--hwdec=auto-safe")
             .arg("--keep-open=yes")
             .arg("--osc=no");
     }

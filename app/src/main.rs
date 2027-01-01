@@ -256,6 +256,7 @@ struct NewPipeApp {
 
     // Embedded in-window mpv host, process, pop-out processes, and IPC poller stop flag
     embed_host: Option<EmbeddedHost>,
+    last_player_bounds: Option<(i32, i32, i32, i32)>,
     active_mpv: Option<Child>,
     popout_mpvs: Vec<Child>,
     embedded_playing: bool,
@@ -381,6 +382,7 @@ impl NewPipeApp {
             dur_req_tx,
             dur_requested: HashSet::new(),
             embed_host: None,
+            last_player_bounds: None,
             active_mpv: None,
             popout_mpvs: Vec::new(),
             embedded_playing: false,
@@ -868,6 +870,9 @@ impl NewPipeApp {
                     if self.nav_in_flight.is_none() && self.progress.is_none() {
                         self.busy = false;
                     }
+                    if embed && self.detail.is_none() {
+                        continue;
+                    }
                     match result {
                         Ok((video_url, audio_url)) => {
                             if embed {
@@ -878,6 +883,19 @@ impl NewPipeApp {
                             } else {
                                 None
                             };
+                            if embed && wid.is_some() && !audio_only {
+                                let ppp = ctx.pixels_per_point();
+                                let default_bounds = (
+                                    (16.0 * ppp).round() as i32,
+                                    (120.0 * ppp).round() as i32,
+                                    (576.0 * ppp).round() as i32,
+                                    (324.0 * ppp).round() as i32,
+                                );
+                                let (x, y, w, h) = self.last_player_bounds.unwrap_or(default_bounds);
+                                if let Some(host) = &mut self.embed_host {
+                                    host.set_bounds(x, y, w, h);
+                                }
+                            }
                             let ipc_pipe = if embed && wid.is_some() {
                                 Some(mpv_ipc::embedded_pipe_path())
                             } else {
@@ -926,7 +944,14 @@ impl NewPipeApp {
                                         format!("Playing: {title}")
                                     };
                                 }
-                                Err(e) => self.status = format!("mpv error: {e}"),
+                                Err(e) => {
+                                    if embed {
+                                        if let Some(host) = &mut self.embed_host {
+                                            host.hide();
+                                        }
+                                    }
+                                    self.status = format!("mpv error: {e}");
+                                }
                             }
                         }
                         Err(e) => self.status = format!("Playback error: {e}"),
@@ -1083,6 +1108,7 @@ impl NewPipeApp {
 
     fn open_video_detail(&mut self, url: String, title: &str) {
         self.stop_embedded_player();
+        self.last_player_bounds = None;
         self.nav_gen = self.nav_gen.wrapping_add(1);
         let gen = self.nav_gen;
         self.nav_in_flight = Some(gen);
@@ -3524,15 +3550,17 @@ impl NewPipeApp {
         }
 
         if let Some(rect) = player_rect_opt {
+            let ppp = ctx.pixels_per_point();
+            let bounds = (
+                (rect.min.x * ppp).round() as i32,
+                (rect.min.y * ppp).round() as i32,
+                (rect.width() * ppp).round() as i32,
+                (rect.height() * ppp).round() as i32,
+            );
+            self.last_player_bounds = Some(bounds);
             if self.embedded_playing {
-                let ppp = ctx.pixels_per_point();
                 if let Some(host) = &mut self.embed_host {
-                    host.set_bounds(
-                        (rect.min.x * ppp).round() as i32,
-                        (rect.min.y * ppp).round() as i32,
-                        (rect.width() * ppp).round() as i32,
-                        (rect.height() * ppp).round() as i32,
-                    );
+                    host.set_bounds(bounds.0, bounds.1, bounds.2, bounds.3);
                 }
             }
         }
