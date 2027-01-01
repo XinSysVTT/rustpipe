@@ -42,6 +42,10 @@ pub fn play_in_mpv(
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.arg("--ytdl=no")
         .arg("--network-timeout=15")
+        .arg("--cache=yes")
+        .arg("--demuxer-max-bytes=64MiB")
+        .arg("--demuxer-max-back-bytes=32MiB")
+        .arg("--hr-seek=no")
         .arg(format!("--force-media-title={title}"))
         .arg("--input-ipc-server=\\\\.\\pipe\\rustpipe-mpv");
     if start_seconds > 5 {

@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod db;
 mod download;
@@ -10,6 +10,7 @@ mod newpipe_import;
 mod paths;
 mod player;
 mod rss;
+mod settings;
 mod sponsorblock;
 mod thumbnails;
 mod updater;
@@ -21,6 +22,7 @@ use extractor::{
     ChannelResponse, CommentItem, Extractor, NewPipeSidecar, SearchItem, StreamResponse,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use settings::AppSettings;
 use sponsorblock::SponsorSegment;
 use std::collections::VecDeque;
 use std::process::Child;
@@ -41,6 +43,7 @@ enum Tab {
     Queue,
     Playlists,
     History,
+    Settings,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -101,6 +104,17 @@ impl QualityPref {
             QualityPref::Q720p => "720p",
             QualityPref::Q480p => "480p",
             QualityPref::AudioOnly => "Audio Only",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s {
+            "Best" => QualityPref::Best,
+            "1080p" => QualityPref::Q1080p,
+            "720p" => QualityPref::Q720p,
+            "480p" => QualityPref::Q480p,
+            "Audio Only" => QualityPref::AudioOnly,
+            _ => QualityPref::Q1080p,
         }
     }
 }
@@ -173,6 +187,8 @@ enum BgResult {
         pos: i64,
         duration: i64,
         paused: bool,
+        buffering: bool,
+        buffer_percent: i64,
     },
     SponsorSkipped {
         category: String,
@@ -191,6 +207,7 @@ struct NewPipeApp {
     progress: Option<(usize, usize)>,
     quality: QualityPref,
     sponsorblock_enabled: bool,
+    settings: AppSettings,
     available_update: Option<UpdateInfo>,
 
     // Active sub-pages
@@ -206,6 +223,8 @@ struct NewPipeApp {
     player_pos: f64,
     player_dur: f64,
     player_paused: bool,
+    player_buffering: bool,
+    player_buffer_pct: i64,
     player_volume: f32,
     player_muted: bool,
     player_speed: f32,
@@ -251,18 +270,25 @@ impl NewPipeApp {
         let db_file = paths::db_path();
         let db = Database::open(&db_file.to_string_lossy())
             .expect("Failed to open SQLite database");
+        let settings = AppSettings::load();
         let (tx, rx) = channel();
         let mut app = Self {
             tab: Tab::Feed,
-            view_mode: ViewMode::Grid,
+            view_mode: if settings.default_view_list {
+                ViewMode::List
+            } else {
+                ViewMode::Grid
+            },
             db,
             sidecar: NewPipeSidecar::locate(),
             thumbs: ThumbnailCache::new(),
-            status: "Ready — click any video to open its details".into(),
+            status: "Ready â€” click any video to open its details".into(),
             busy: false,
             progress: None,
-            quality: QualityPref::Best,
-            sponsorblock_enabled: true,
+            quality: QualityPref::from_str(&settings.default_quality),
+            sponsorblock_enabled: settings.sponsorblock_enabled,
+            player_volume: settings.default_volume,
+            settings,
             available_update: None,
             detail: None,
             channel_page: None,
@@ -274,7 +300,8 @@ impl NewPipeApp {
             player_pos: 0.0,
             player_dur: 0.0,
             player_paused: false,
-            player_volume: 100.0,
+            player_buffering: false,
+            player_buffer_pct: 100,
             player_muted: false,
             player_speed: 1.0,
             tx,
@@ -334,12 +361,17 @@ impl NewPipeApp {
             }
         }
         // Check GitHub Releases for updates in the background
-        let tx_upd = app.tx.clone();
-        thread::spawn(move || {
-            if let Some(info) = updater::check_for_update() {
-                let _ = tx_upd.send(BgResult::UpdateAvailable(info));
-            }
-        });
+        if app.settings.check_updates_on_startup {
+            let tx_upd = app.tx.clone();
+            thread::spawn(move || {
+                if let Some(info) = updater::check_for_update() {
+                    let _ = tx_upd.send(BgResult::UpdateAvailable(info));
+                }
+            });
+        }
+        if app.settings.auto_refresh_subs && !app.subscriptions.is_empty() && app.detail.is_none() {
+            app.start_refresh_feed();
+        }
         app
     }
 
@@ -352,6 +384,11 @@ impl NewPipeApp {
             let _ = child.wait();
         }
         self.embedded_playing = false;
+        self.player_pos = 0.0;
+        self.player_dur = 0.0;
+        self.player_paused = false;
+        self.player_buffering = false;
+        self.player_buffer_pct = 100;
         if let Some(host) = &mut self.embed_host {
             host.hide();
         }
@@ -425,18 +462,20 @@ impl NewPipeApp {
             thread::sleep(Duration::from_millis(1200));
 
             while !stop.load(Ordering::Relaxed) {
-                if let Some((pos, dur, paused)) = mpv_ipc::get_playback_state() {
+                if let Some(st) = mpv_ipc::get_playback_state() {
                     let _ = tx.send(BgResult::PlaybackProgress {
                         url: url.clone(),
-                        pos: pos.round() as i64,
-                        duration: dur.round() as i64,
-                        paused,
+                        pos: st.pos.round() as i64,
+                        duration: st.duration.round() as i64,
+                        paused: st.paused,
+                        buffering: st.buffering,
+                        buffer_percent: st.buffer_percent,
                     });
 
                     if sb_enabled {
                         for seg in &segments {
-                            if pos >= seg.start
-                                && pos < seg.end - 0.5
+                            if st.pos >= seg.start
+                                && st.pos < seg.end - 0.5
                                 && (seg.end - last_skip_end).abs() > 0.5
                             {
                                 last_skip_end = seg.end;
@@ -693,10 +732,14 @@ impl NewPipeApp {
                     pos,
                     duration,
                     paused,
+                    buffering,
+                    buffer_percent,
                 } => {
                     self.player_pos = pos as f64;
                     self.player_dur = duration as f64;
                     self.player_paused = paused;
+                    self.player_buffering = buffering;
+                    self.player_buffer_pct = buffer_percent;
                     if duration > 0 && pos > 0 {
                         let _ = self.db.save_progress(&url, pos, duration);
                         if let Some(d) = &mut self.detail {
@@ -1178,7 +1221,7 @@ fn fmt_duration(secs: Option<i64>) -> String {
 
 fn fmt_count(n: i64) -> String {
     if n < 0 {
-        return "—".into();
+        return "â€”".into();
     }
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
@@ -1216,7 +1259,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-        out.push('…');
+        out.push('â€¦');
         out
     }
 }
@@ -1565,7 +1608,7 @@ impl NewPipeApp {
             let subbed_url = self.find_subscribed_url(&url, &name);
 
             ui.horizontal(|ui| {
-                if ui.button("← Back").clicked() {
+                if ui.button("â† Back").clicked() {
                     go_back = true;
                 }
                 ui.add_space(10.0);
@@ -1576,14 +1619,14 @@ impl NewPipeApp {
                         .size(20.0),
                 );
                 ui.label(
-                    egui::RichText::new(format!("• {subs_count} subscribers"))
+                    egui::RichText::new(format!("â€¢ {subs_count} subscribers"))
                         .color(NP_TEXT_MUTED)
                         .size(13.0),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(existing_url) = subbed_url {
                         if ui
-                            .button("Subscribed ✓")
+                            .button("Subscribed âœ“")
                             .on_hover_text("Click to unsubscribe")
                             .clicked()
                         {
@@ -1694,7 +1737,7 @@ impl NewPipeApp {
             let dur = fmt_duration(d.stream.duration);
 
             ui.horizontal(|ui| {
-                if ui.button("← Back").clicked() {
+                if ui.button("â† Back").clicked() {
                     go_back = true;
                 }
                 ui.add_space(8.0);
@@ -1822,16 +1865,16 @@ impl NewPipeApp {
                             ui.horizontal(|ui| {
                                 if is_embedded_playing {
                                     if ui
-                                        .small_button("⏪ 10s")
+                                        .small_button("âª 10s")
                                         .on_hover_text("Rewind 10s")
                                         .clicked()
                                     {
                                         thread::spawn(|| mpv_ipc::seek_relative(-10.0));
                                     }
                                     let pp_lbl = if self.player_paused {
-                                        "▶ Play"
+                                        "â–¶ Play"
                                     } else {
-                                        "⏸ Pause"
+                                        "â¸ Pause"
                                     };
                                     if ui
                                         .add(
@@ -1848,14 +1891,14 @@ impl NewPipeApp {
                                         thread::spawn(mpv_ipc::toggle_pause);
                                     }
                                     if ui
-                                        .small_button("10s ⏩")
+                                        .small_button("10s â©")
                                         .on_hover_text("Forward 10s")
                                         .clicked()
                                     {
                                         thread::spawn(|| mpv_ipc::seek_relative(10.0));
                                     }
                                     if ui
-                                        .small_button("■")
+                                        .small_button("â– ")
                                         .on_hover_text("Stop playback")
                                         .clicked()
                                     {
@@ -1865,7 +1908,7 @@ impl NewPipeApp {
                                     .add_enabled(
                                         !busy,
                                         egui::Button::new(
-                                            egui::RichText::new("▶ Play")
+                                            egui::RichText::new("â–¶ Play")
                                                 .color(egui::Color32::WHITE)
                                                 .strong(),
                                         )
@@ -1891,17 +1934,26 @@ impl NewPipeApp {
                                     let p = cur_pos as i64;
                                     chs.iter().rev().find(|c| c.start_seconds <= p)
                                 });
-                                let time_lbl = if let Some(ch) = active_ch {
+                                let time_lbl = if self.player_buffering {
+                                    format!("Buffering {}%...", self.player_buffer_pct)
+                                } else if let Some(ch) = active_ch {
                                     format!(
-                                        "{pos_txt} / {dur_txt}  •  {}",
+                                        "{pos_txt} / {dur_txt}  â€¢  {}",
                                         truncate_chars(&ch.title, 22)
                                     )
                                 } else {
                                     format!("{pos_txt} / {dur_txt}")
                                 };
+                                if self.player_buffering {
+                                    ui.spinner();
+                                }
                                 ui.label(
                                     egui::RichText::new(time_lbl)
-                                        .color(NP_TEXT_MUTED)
+                                        .color(if self.player_buffering {
+                                            egui::Color32::from_rgb(0xFF, 0xD2, 0x6A)
+                                        } else {
+                                            NP_TEXT_MUTED
+                                        })
                                         .size(11.5),
                                 );
 
@@ -1910,7 +1962,7 @@ impl NewPipeApp {
                                     |ui| {
                                         if is_embedded_playing {
                                             if ui
-                                                .small_button("⛶")
+                                                .small_button("â›¶")
                                                 .on_hover_text("Fullscreen")
                                                 .clicked()
                                             {
@@ -1946,7 +1998,7 @@ impl NewPipeApp {
                                             let v = self.player_volume;
                                             thread::spawn(move || mpv_ipc::set_volume(v));
                                         }
-                                        let mute_lbl = if self.player_muted { "🔇" } else { "🔊" };
+                                        let mute_lbl = if self.player_muted { "ðŸ”‡" } else { "ðŸ”Š" };
                                         if ui
                                             .small_button(mute_lbl)
                                             .on_hover_text("Mute / Unmute")
@@ -1985,7 +2037,7 @@ impl NewPipeApp {
                         }
                         if let Some(existing_url) = &detail_subbed_url {
                             if ui
-                                .button("Subscribed ✓")
+                                .button("Subscribed âœ“")
                                 .on_hover_text("Click to unsubscribe")
                                 .clicked()
                             {
@@ -2012,7 +2064,7 @@ impl NewPipeApp {
                     let likes = fmt_count(d.stream.like_count.unwrap_or(-1));
                     let date = d.stream.upload_date.as_deref().unwrap_or("");
                     ui.label(
-                        egui::RichText::new(format!("{views} views  •  {likes} likes  •  {date}"))
+                        egui::RichText::new(format!("{views} views  â€¢  {likes} likes  â€¢  {date}"))
                             .color(NP_TEXT_MUTED)
                             .size(12.5),
                     );
@@ -2021,9 +2073,9 @@ impl NewPipeApp {
                     // Row 1: Playback actions
                     ui.horizontal(|ui| {
                         let play_lbl = if d.resume_seconds > 5 {
-                            format!("▶ Resume ({})", fmt_duration(Some(d.resume_seconds)))
+                            format!("â–¶ Resume ({})", fmt_duration(Some(d.resume_seconds)))
                         } else {
-                            "▶ Play".to_string()
+                            "â–¶ Play".to_string()
                         };
                         if ui
                             .add_enabled(
@@ -2054,7 +2106,7 @@ impl NewPipeApp {
                         }
                         if is_embedded_playing {
                             if ui
-                                .add(egui::Button::new("■ Stop").min_size(egui::vec2(64.0, 32.0)))
+                                .add(egui::Button::new("â–  Stop").min_size(egui::vec2(64.0, 32.0)))
                                 .clicked()
                             {
                                 do_stop = true;
@@ -2084,13 +2136,13 @@ impl NewPipeApp {
                     // Row 2: Download, Queue, Playlist
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(!busy, egui::Button::new("⬇ Download Video"))
+                            .add_enabled(!busy, egui::Button::new("â¬‡ Download Video"))
                             .clicked()
                         {
                             do_download = Some(false);
                         }
                         if ui
-                            .add_enabled(!busy, egui::Button::new("⬇ Audio"))
+                            .add_enabled(!busy, egui::Button::new("â¬‡ Audio"))
                             .clicked()
                         {
                             do_download = Some(true);
@@ -2151,7 +2203,7 @@ impl NewPipeApp {
                     });
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("Double-click video for fullscreen • Downloads save to Downloads\\RustPipe")
+                        egui::RichText::new("Double-click video for fullscreen â€¢ Downloads save to Downloads\\RustPipe")
                             .color(NP_TEXT_MUTED)
                             .size(11.0),
                     );
@@ -2280,7 +2332,7 @@ impl NewPipeApp {
                                             if lk > 0 {
                                                 ui.label(
                                                     egui::RichText::new(format!(
-                                                        "• {} likes",
+                                                        "â€¢ {} likes",
                                                         fmt_count(lk)
                                                     ))
                                                     .color(NP_TEXT_MUTED)
@@ -2533,6 +2585,15 @@ impl eframe::App for NewPipeApp {
                     {
                         clear_subpages = true;
                     }
+                    if newpipe_tab_button(
+                        ui,
+                        &mut self.tab,
+                        subpage_open,
+                        Tab::Settings,
+                        "SETTINGS",
+                    ) {
+                        clear_subpages = true;
+                    }
                 });
                 if clear_subpages {
                     self.detail = None;
@@ -2696,7 +2757,7 @@ impl eframe::App for NewPipeApp {
                                 |ui| {
                                     ui.label(
                                         egui::RichText::new(format!(
-                                            "{} videos • {} subscriptions",
+                                            "{} videos â€¢ {} subscriptions",
                                             self.feed_items.len(),
                                             self.subscriptions.len()
                                         ))
@@ -2737,7 +2798,7 @@ impl eframe::App for NewPipeApp {
                                                 let sub = if rel.is_empty() {
                                                     item.uploader.clone()
                                                 } else {
-                                                    format!("{} • {rel}", item.uploader)
+                                                    format!("{} â€¢ {rel}", item.uploader)
                                                 };
                                                 let frac = progress_fraction(
                                                     item.watched,
@@ -2754,7 +2815,7 @@ impl eframe::App for NewPipeApp {
                                                     frac,
                                                     |ui| {
                                                         if ui
-                                                            .small_button("▶")
+                                                            .small_button("â–¶")
                                                             .on_hover_text("Quick play")
                                                             .clicked()
                                                         {
@@ -2776,7 +2837,7 @@ impl eframe::App for NewPipeApp {
                                                             });
                                                         }
                                                         let w_lbl =
-                                                            if item.watched { "✓" } else { "○" };
+                                                            if item.watched { "âœ“" } else { "â—‹" };
                                                         if ui
                                                             .small_button(w_lbl)
                                                             .on_hover_text("Toggle watched")
@@ -2823,7 +2884,7 @@ impl eframe::App for NewPipeApp {
                                         let sub = if rel.is_empty() {
                                             item.uploader.clone()
                                         } else {
-                                            format!("{} • {rel}", item.uploader)
+                                            format!("{} â€¢ {rel}", item.uploader)
                                         };
                                         let frac = progress_fraction(
                                             item.watched,
@@ -2838,7 +2899,7 @@ impl eframe::App for NewPipeApp {
                                             "",
                                             frac,
                                             |ui| {
-                                                if ui.small_button("▶ Quick Play").clicked() {
+                                                if ui.small_button("â–¶ Quick Play").clicked() {
                                                     to_quick_play = Some((
                                                         item.url.clone(),
                                                         item.title.clone(),
@@ -2853,7 +2914,7 @@ impl eframe::App for NewPipeApp {
                                                     });
                                                 }
                                                 let w_lbl = if item.watched {
-                                                    "Watched ✓"
+                                                    "Watched âœ“"
                                                 } else {
                                                     "Mark Watched"
                                                 };
@@ -2986,7 +3047,7 @@ impl eframe::App for NewPipeApp {
                         ui.horizontal(|ui| {
                             ui.label("NewPipe JSON:");
                             ui.text_edit_singleline(&mut self.import_path);
-                            if ui.button("Browse…").clicked() {
+                            if ui.button("Browseâ€¦").clicked() {
                                 if let Some(picked) = file_dialog::pick_json_file() {
                                     self.import_path = picked;
                                 }
@@ -3174,7 +3235,7 @@ impl eframe::App for NewPipeApp {
                                                     |ui| {
                                                         if !is_ch
                                                             && ui
-                                                                .small_button("▶")
+                                                                .small_button("â–¶")
                                                                 .on_hover_text("Quick play")
                                                                 .clicked()
                                                         {
@@ -3240,7 +3301,7 @@ impl eframe::App for NewPipeApp {
                                             0.0,
                                             |ui| {
                                                 if !is_ch
-                                                    && ui.small_button("▶ Quick Play").clicked()
+                                                    && ui.small_button("â–¶ Quick Play").clicked()
                                                 {
                                                     to_quick_play = Some((
                                                         item.url.clone(),
@@ -3302,7 +3363,7 @@ impl eframe::App for NewPipeApp {
                                 .add_enabled(
                                     !self.queue.is_empty() && !self.busy,
                                     egui::Button::new(
-                                        egui::RichText::new("▶ Play Next")
+                                        egui::RichText::new("â–¶ Play Next")
                                             .color(egui::Color32::WHITE),
                                     )
                                     .fill(NEWPIPE_RED),
@@ -3460,7 +3521,7 @@ impl eframe::App for NewPipeApp {
                                 let sub = if rel.is_empty() {
                                     item.uploader.clone()
                                 } else {
-                                    format!("{} • watched {rel}", item.uploader)
+                                    format!("{} â€¢ watched {rel}", item.uploader)
                                 };
                                 if render_list_row(ui, tex, &item.title, &sub, "", 1.0, |_ui| {}) {
                                     to_open = Some((item.stream_url.clone(), item.title.clone()));
@@ -3470,6 +3531,129 @@ impl eframe::App for NewPipeApp {
                         if let Some((u, t)) = to_open {
                             self.open_video_detail(u, &t);
                         }
+                    }
+                    Tab::Settings => {
+                        ui.heading("RustPipe Settings");
+                        ui.add_space(10.0);
+                        let mut changed = false;
+
+                        if ui
+                            .checkbox(
+                                &mut self.settings.auto_refresh_subs,
+                                "Auto-refresh subscriptions on startup",
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.settings.sponsorblock_enabled,
+                                "Enable SponsorBlock auto-skip by default",
+                            )
+                            .changed()
+                        {
+                            self.sponsorblock_enabled = self.settings.sponsorblock_enabled;
+                            changed = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.settings.default_view_list,
+                                "Start in List View (instead of Grid View)",
+                            )
+                            .changed()
+                        {
+                            self.view_mode = if self.settings.default_view_list {
+                                ViewMode::List
+                            } else {
+                                ViewMode::Grid
+                            };
+                            changed = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.settings.check_updates_on_startup,
+                                "Check GitHub Releases for updates on startup",
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Default quality:");
+                            let mut q_pref = QualityPref::from_str(&self.settings.default_quality);
+                            egui::ComboBox::from_id_salt("settings_quality_combo")
+                                .selected_text(q_pref.label())
+                                .show_ui(ui, |ui| {
+                                    for q in [
+                                        QualityPref::Best,
+                                        QualityPref::Q1080p,
+                                        QualityPref::Q720p,
+                                        QualityPref::Q480p,
+                                        QualityPref::AudioOnly,
+                                    ] {
+                                        if ui.selectable_value(&mut q_pref, q, q.label()).clicked()
+                                        {
+                                            self.settings.default_quality = q.label().to_string();
+                                            self.quality = q;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Default volume:");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut self.settings.default_volume, 0.0..=100.0)
+                                        .suffix("%"),
+                                )
+                                .changed()
+                            {
+                                self.player_volume = self.settings.default_volume;
+                                changed = true;
+                            }
+                        });
+
+                        if changed {
+                            self.settings.save();
+                            self.status = "Settings saved.".into();
+                        }
+
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Data folder: {}",
+                                paths::data_dir().display()
+                            ))
+                            .color(NP_TEXT_MUTED),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Downloads folder: {}",
+                                download::downloads_dir().display()
+                            ))
+                            .color(NP_TEXT_MUTED),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Open Data Folder").clicked() {
+                                let _ = std::process::Command::new("explorer")
+                                    .arg(paths::data_dir())
+                                    .spawn();
+                            }
+                            if ui.button("Open Downloads Folder").clicked() {
+                                let _ = std::process::Command::new("explorer")
+                                    .arg(download::downloads_dir())
+                                    .spawn();
+                            }
+                        });
                     }
                 }
             });

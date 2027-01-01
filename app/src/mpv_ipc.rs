@@ -5,8 +5,15 @@ use std::time::Duration;
 
 const PIPE_PATH: &str = r"\\.\pipe\rustpipe-mpv";
 
-// Serialize all named-pipe access so commands never collide with the poller on Windows (ERROR_PIPE_BUSY)
 static IPC_LOCK: Mutex<()> = Mutex::new(());
+
+pub struct PlaybackState {
+    pub pos: f64,
+    pub duration: f64,
+    pub paused: bool,
+    pub buffering: bool,
+    pub buffer_percent: i64,
+}
 
 fn open_pipe_with_retry() -> Option<File> {
     for _ in 0..5 {
@@ -28,15 +35,17 @@ fn send_single_command(payload: &str) {
     let _ = pipe.flush();
 }
 
-/// Fetches `(time_pos, duration, paused)` over ONE named-pipe connection (avoids ERROR_PIPE_BUSY).
-pub fn get_playback_state() -> Option<(f64, f64, bool)> {
+/// Fetches playback position, duration, pause, and buffering state over ONE named-pipe connection.
+pub fn get_playback_state() -> Option<PlaybackState> {
     let _guard = IPC_LOCK.lock().ok()?;
     let mut pipe = open_pipe_with_retry()?;
 
     let batch = concat!(
         r#"{"command":["get_property","time-pos"],"request_id":1}"#, "\n",
         r#"{"command":["get_property","duration"],"request_id":2}"#, "\n",
-        r#"{"command":["get_property","pause"],"request_id":3}"#, "\n"
+        r#"{"command":["get_property","pause"],"request_id":3}"#, "\n",
+        r#"{"command":["get_property","paused-for-cache"],"request_id":4}"#, "\n",
+        r#"{"command":["get_property","cache-buffering-state"],"request_id":5}"#, "\n"
     );
     pipe.write_all(batch.as_bytes()).ok()?;
     pipe.flush().ok()?;
@@ -45,9 +54,11 @@ pub fn get_playback_state() -> Option<(f64, f64, bool)> {
     let mut pos: Option<f64> = None;
     let mut dur: Option<f64> = None;
     let mut paused: Option<bool> = None;
+    let mut buffering: Option<bool> = None;
+    let mut buf_pct: Option<i64> = None;
 
     let mut line = String::new();
-    for _ in 0..24 {
+    for _ in 0..32 {
         line.clear();
         if reader.read_line(&mut line).ok()? == 0 {
             break;
@@ -57,15 +68,28 @@ pub fn get_playback_state() -> Option<(f64, f64, bool)> {
                 Some(1) => pos = v.get("data").and_then(|d| d.as_f64()),
                 Some(2) => dur = v.get("data").and_then(|d| d.as_f64()),
                 Some(3) => paused = v.get("data").and_then(|d| d.as_bool()),
+                Some(4) => buffering = v.get("data").and_then(|d| d.as_bool()),
+                Some(5) => buf_pct = v.get("data").and_then(|d| d.as_i64()),
                 _ => {}
             }
-            if pos.is_some() && dur.is_some() && paused.is_some() {
+            if pos.is_some()
+                && dur.is_some()
+                && paused.is_some()
+                && buffering.is_some()
+                && buf_pct.is_some()
+            {
                 break;
             }
         }
     }
 
-    Some((pos?, dur?, paused.unwrap_or(false)))
+    Some(PlaybackState {
+        pos: pos?,
+        duration: dur?,
+        paused: paused.unwrap_or(false),
+        buffering: buffering.unwrap_or(false),
+        buffer_percent: buf_pct.unwrap_or(100),
+    })
 }
 
 pub fn seek_absolute(seconds: f64) {
