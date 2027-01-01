@@ -1,4 +1,4 @@
-﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod db;
 mod download;
@@ -282,7 +282,7 @@ impl NewPipeApp {
             db,
             sidecar: NewPipeSidecar::locate(),
             thumbs: ThumbnailCache::new(),
-            status: "Ready â€” click any video to open its details".into(),
+            status: "Ready — click any video to open its details".into(),
             busy: false,
             progress: None,
             quality: QualityPref::from_str(&settings.default_quality),
@@ -1221,7 +1221,7 @@ fn fmt_duration(secs: Option<i64>) -> String {
 
 fn fmt_count(n: i64) -> String {
     if n < 0 {
-        return "â€”".into();
+        return "—".into();
     }
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
@@ -1259,7 +1259,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-        out.push('â€¦');
+        out.push('…');
         out
     }
 }
@@ -1608,7 +1608,7 @@ impl NewPipeApp {
             let subbed_url = self.find_subscribed_url(&url, &name);
 
             ui.horizontal(|ui| {
-                if ui.button("â† Back").clicked() {
+                if ui.button("← Back").clicked() {
                     go_back = true;
                 }
                 ui.add_space(10.0);
@@ -1619,14 +1619,14 @@ impl NewPipeApp {
                         .size(20.0),
                 );
                 ui.label(
-                    egui::RichText::new(format!("â€¢ {subs_count} subscribers"))
+                    egui::RichText::new(format!("• {subs_count} subscribers"))
                         .color(NP_TEXT_MUTED)
                         .size(13.0),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(existing_url) = subbed_url {
                         if ui
-                            .button("Subscribed âœ“")
+                            .button("Subscribed ✓")
                             .on_hover_text("Click to unsubscribe")
                             .clicked()
                         {
@@ -1737,7 +1737,7 @@ impl NewPipeApp {
             let dur = fmt_duration(d.stream.duration);
 
             ui.horizontal(|ui| {
-                if ui.button("â† Back").clicked() {
+                if ui.button("← Back").clicked() {
                     go_back = true;
                 }
                 ui.add_space(8.0);
@@ -1865,16 +1865,16 @@ impl NewPipeApp {
                             ui.horizontal(|ui| {
                                 if is_embedded_playing {
                                     if ui
-                                        .small_button("âª 10s")
+                                        .small_button("⏪ 10s")
                                         .on_hover_text("Rewind 10s")
                                         .clicked()
                                     {
                                         thread::spawn(|| mpv_ipc::seek_relative(-10.0));
                                     }
                                     let pp_lbl = if self.player_paused {
-                                        "â–¶ Play"
+                                        "▶ Play"
                                     } else {
-                                        "â¸ Pause"
+                                        "⏸ Pause"
                                     };
                                     if ui
                                         .add(
@@ -1891,14 +1891,14 @@ impl NewPipeApp {
                                         thread::spawn(mpv_ipc::toggle_pause);
                                     }
                                     if ui
-                                        .small_button("10s â©")
+                                        .small_button("10s ⏩")
                                         .on_hover_text("Forward 10s")
                                         .clicked()
                                     {
                                         thread::spawn(|| mpv_ipc::seek_relative(10.0));
                                     }
                                     if ui
-                                        .small_button("â– ")
+                                        .small_button("■")
                                         .on_hover_text("Stop playback")
                                         .clicked()
                                     {
@@ -1908,7 +1908,7 @@ impl NewPipeApp {
                                     .add_enabled(
                                         !busy,
                                         egui::Button::new(
-                                            egui::RichText::new("â–¶ Play")
+                                            egui::RichText::new("▶ Play")
                                                 .color(egui::Color32::WHITE)
                                                 .strong(),
                                         )
@@ -1938,7 +1938,7 @@ impl NewPipeApp {
                                     format!("Buffering {}%...", self.player_buffer_pct)
                                 } else if let Some(ch) = active_ch {
                                     format!(
-                                        "{pos_txt} / {dur_txt}  â€¢  {}",
+                                        "{pos_txt} / {dur_txt}  •  {}",
                                         truncate_chars(&ch.title, 22)
                                     )
                                 } else {
@@ -1962,7 +1962,7 @@ impl NewPipeApp {
                                     |ui| {
                                         if is_embedded_playing {
                                             if ui
-                                                .small_button("â›¶")
+                                                .small_button("⛶")
                                                 .on_hover_text("Fullscreen")
                                                 .clicked()
                                             {
@@ -1998,7 +1998,7 @@ impl NewPipeApp {
                                             let v = self.player_volume;
                                             thread::spawn(move || mpv_ipc::set_volume(v));
                                         }
-                                        let mute_lbl = if self.player_muted { "ðŸ”‡" } else { "ðŸ”Š" };
+                                        let mute_lbl = if self.player_muted { "🔇" } else { "🔊" };
                                         if ui
                                             .small_button(mute_lbl)
                                             .on_hover_text("Mute / Unmute")
@@ -2037,7 +2037,7 @@ impl NewPipeApp {
                         }
                         if let Some(existing_url) = &detail_subbed_url {
                             if ui
-                                .button("Subscribed âœ“")
+                                .button("Subscribed ✓")
                                 .on_hover_text("Click to unsubscribe")
                                 .clicked()
                             {
@@ -2064,7 +2064,7 @@ impl NewPipeApp {
                     let likes = fmt_count(d.stream.like_count.unwrap_or(-1));
                     let date = d.stream.upload_date.as_deref().unwrap_or("");
                     ui.label(
-                        egui::RichText::new(format!("{views} views  â€¢  {likes} likes  â€¢  {date}"))
+                        egui::RichText::new(format!("{views} views  •  {likes} likes  •  {date}"))
                             .color(NP_TEXT_MUTED)
                             .size(12.5),
                     );
@@ -2073,9 +2073,9 @@ impl NewPipeApp {
                     // Row 1: Playback actions
                     ui.horizontal(|ui| {
                         let play_lbl = if d.resume_seconds > 5 {
-                            format!("â–¶ Resume ({})", fmt_duration(Some(d.resume_seconds)))
+                            format!("▶ Resume ({})", fmt_duration(Some(d.resume_seconds)))
                         } else {
-                            "â–¶ Play".to_string()
+                            "▶ Play".to_string()
                         };
                         if ui
                             .add_enabled(
@@ -2106,7 +2106,7 @@ impl NewPipeApp {
                         }
                         if is_embedded_playing {
                             if ui
-                                .add(egui::Button::new("â–  Stop").min_size(egui::vec2(64.0, 32.0)))
+                                .add(egui::Button::new("■ Stop").min_size(egui::vec2(64.0, 32.0)))
                                 .clicked()
                             {
                                 do_stop = true;
@@ -2136,13 +2136,13 @@ impl NewPipeApp {
                     // Row 2: Download, Queue, Playlist
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(!busy, egui::Button::new("â¬‡ Download Video"))
+                            .add_enabled(!busy, egui::Button::new("⬇ Download Video"))
                             .clicked()
                         {
                             do_download = Some(false);
                         }
                         if ui
-                            .add_enabled(!busy, egui::Button::new("â¬‡ Audio"))
+                            .add_enabled(!busy, egui::Button::new("⬇ Audio"))
                             .clicked()
                         {
                             do_download = Some(true);
@@ -2203,7 +2203,7 @@ impl NewPipeApp {
                     });
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("Double-click video for fullscreen â€¢ Downloads save to Downloads\\RustPipe")
+                        egui::RichText::new("Double-click video for fullscreen • Downloads save to Downloads\\RustPipe")
                             .color(NP_TEXT_MUTED)
                             .size(11.0),
                     );
@@ -2332,7 +2332,7 @@ impl NewPipeApp {
                                             if lk > 0 {
                                                 ui.label(
                                                     egui::RichText::new(format!(
-                                                        "â€¢ {} likes",
+                                                        "• {} likes",
                                                         fmt_count(lk)
                                                     ))
                                                     .color(NP_TEXT_MUTED)
@@ -2757,7 +2757,7 @@ impl eframe::App for NewPipeApp {
                                 |ui| {
                                     ui.label(
                                         egui::RichText::new(format!(
-                                            "{} videos â€¢ {} subscriptions",
+                                            "{} videos • {} subscriptions",
                                             self.feed_items.len(),
                                             self.subscriptions.len()
                                         ))
@@ -2798,7 +2798,7 @@ impl eframe::App for NewPipeApp {
                                                 let sub = if rel.is_empty() {
                                                     item.uploader.clone()
                                                 } else {
-                                                    format!("{} â€¢ {rel}", item.uploader)
+                                                    format!("{} • {rel}", item.uploader)
                                                 };
                                                 let frac = progress_fraction(
                                                     item.watched,
@@ -2815,7 +2815,7 @@ impl eframe::App for NewPipeApp {
                                                     frac,
                                                     |ui| {
                                                         if ui
-                                                            .small_button("â–¶")
+                                                            .small_button("▶")
                                                             .on_hover_text("Quick play")
                                                             .clicked()
                                                         {
@@ -2837,7 +2837,7 @@ impl eframe::App for NewPipeApp {
                                                             });
                                                         }
                                                         let w_lbl =
-                                                            if item.watched { "âœ“" } else { "â—‹" };
+                                                            if item.watched { "✓" } else { "○" };
                                                         if ui
                                                             .small_button(w_lbl)
                                                             .on_hover_text("Toggle watched")
@@ -2884,7 +2884,7 @@ impl eframe::App for NewPipeApp {
                                         let sub = if rel.is_empty() {
                                             item.uploader.clone()
                                         } else {
-                                            format!("{} â€¢ {rel}", item.uploader)
+                                            format!("{} • {rel}", item.uploader)
                                         };
                                         let frac = progress_fraction(
                                             item.watched,
@@ -2899,7 +2899,7 @@ impl eframe::App for NewPipeApp {
                                             "",
                                             frac,
                                             |ui| {
-                                                if ui.small_button("â–¶ Quick Play").clicked() {
+                                                if ui.small_button("▶ Quick Play").clicked() {
                                                     to_quick_play = Some((
                                                         item.url.clone(),
                                                         item.title.clone(),
@@ -2914,7 +2914,7 @@ impl eframe::App for NewPipeApp {
                                                     });
                                                 }
                                                 let w_lbl = if item.watched {
-                                                    "Watched âœ“"
+                                                    "Watched ✓"
                                                 } else {
                                                     "Mark Watched"
                                                 };
@@ -3047,7 +3047,7 @@ impl eframe::App for NewPipeApp {
                         ui.horizontal(|ui| {
                             ui.label("NewPipe JSON:");
                             ui.text_edit_singleline(&mut self.import_path);
-                            if ui.button("Browseâ€¦").clicked() {
+                            if ui.button("Browse…").clicked() {
                                 if let Some(picked) = file_dialog::pick_json_file() {
                                     self.import_path = picked;
                                 }
@@ -3235,7 +3235,7 @@ impl eframe::App for NewPipeApp {
                                                     |ui| {
                                                         if !is_ch
                                                             && ui
-                                                                .small_button("â–¶")
+                                                                .small_button("▶")
                                                                 .on_hover_text("Quick play")
                                                                 .clicked()
                                                         {
@@ -3301,7 +3301,7 @@ impl eframe::App for NewPipeApp {
                                             0.0,
                                             |ui| {
                                                 if !is_ch
-                                                    && ui.small_button("â–¶ Quick Play").clicked()
+                                                    && ui.small_button("▶ Quick Play").clicked()
                                                 {
                                                     to_quick_play = Some((
                                                         item.url.clone(),
@@ -3363,7 +3363,7 @@ impl eframe::App for NewPipeApp {
                                 .add_enabled(
                                     !self.queue.is_empty() && !self.busy,
                                     egui::Button::new(
-                                        egui::RichText::new("â–¶ Play Next")
+                                        egui::RichText::new("▶ Play Next")
                                             .color(egui::Color32::WHITE),
                                     )
                                     .fill(NEWPIPE_RED),
@@ -3521,7 +3521,7 @@ impl eframe::App for NewPipeApp {
                                 let sub = if rel.is_empty() {
                                     item.uploader.clone()
                                 } else {
-                                    format!("{} â€¢ watched {rel}", item.uploader)
+                                    format!("{} • watched {rel}", item.uploader)
                                 };
                                 if render_list_row(ui, tex, &item.title, &sub, "", 1.0, |_ui| {}) {
                                     to_open = Some((item.stream_url.clone(), item.title.clone()));
