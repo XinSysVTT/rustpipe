@@ -85,9 +85,7 @@ pub fn play_in_mpv(
         .arg("--demuxer-readahead-secs=600")
         .arg("--demuxer-max-bytes=256MiB")
         .arg("--demuxer-max-back-bytes=128MiB")
-        .arg("--hr-seek=yes")
-        .arg("--initial-audio-sync=yes")
-        .arg("--audio-buffer=0.05")
+        .arg("--hr-seek=absolute")
         .arg("--osd-level=1")
         .arg(format!("--volume={:.0}", volume.clamp(0.0, 130.0)))
         .arg(format!("--force-media-title={title}"));

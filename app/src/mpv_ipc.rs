@@ -178,6 +178,9 @@ pub fn set_speed(speed: f32) {
 }
 
 pub fn set_audio_delay(seconds: f64) {
+    if !seconds.is_finite() {
+        return;
+    }
     let s = seconds.clamp(-2.0, 2.0);
     let cmd = format!(r#"{{"command":["set_property","audio-delay",{s:.3}]}}"#);
     send_single_command(&cmd);

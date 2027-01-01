@@ -3443,7 +3443,7 @@ impl NewPipeApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label("Audio sync:")
-                            .on_hover_text("Negative plays audio earlier; positive delays audio");
+                            .on_hover_text("Saved globally: negative plays audio earlier; positive delays audio");
                         let mut changed_delay = false;
                         if ui.small_button("−50ms").clicked() {
                             self.settings.audio_delay_ms =
