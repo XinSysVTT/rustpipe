@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod db;
 mod download;
 mod embed;
@@ -9,6 +11,7 @@ mod player;
 mod rss;
 mod sponsorblock;
 mod thumbnails;
+mod updater;
 
 use db::{Database, FeedItem, HistoryItem, Playlist, PlaylistItem, Subscription};
 use eframe::egui;
@@ -26,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use thumbnails::ThumbnailCache;
+use updater::UpdateInfo;
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -170,6 +174,7 @@ enum BgResult {
     SponsorSkipped {
         category: String,
     },
+    UpdateAvailable(UpdateInfo),
 }
 
 struct NewPipeApp {
@@ -183,6 +188,7 @@ struct NewPipeApp {
     progress: Option<(usize, usize)>,
     quality: QualityPref,
     sponsorblock_enabled: bool,
+    available_update: Option<UpdateInfo>,
 
     // Active sub-pages
     detail: Option<VideoDetailState>,
@@ -245,6 +251,7 @@ impl NewPipeApp {
             progress: None,
             quality: QualityPref::Best,
             sponsorblock_enabled: true,
+            available_update: None,
             detail: None,
             channel_page: None,
             embed_host: None,
@@ -275,6 +282,13 @@ impl NewPipeApp {
             history_items: Vec::new(),
         };
         app.reload_all();
+        // Check GitHub Releases for updates in the background
+        let tx_upd = app.tx.clone();
+        thread::spawn(move || {
+            if let Some(info) = updater::check_for_update() {
+                let _ = tx_upd.send(BgResult::UpdateAvailable(info));
+            }
+        });
         app
     }
 
@@ -610,6 +624,9 @@ impl NewPipeApp {
                 }
                 BgResult::SponsorSkipped { category } => {
                     self.status = format!("SponsorBlock skipped {category} segment");
+                }
+                BgResult::UpdateAvailable(info) => {
+                    self.available_update = Some(info);
                 }
             }
         }
@@ -2130,8 +2147,58 @@ impl eframe::App for NewPipeApp {
                             .color(NP_TEXT_MUTED)
                             .size(12.0),
                     );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("v{}", updater::CURRENT_VERSION))
+                                .color(NP_TEXT_MUTED)
+                                .size(11.5),
+                        );
+                    });
                 });
             });
+
+        // Update notification banner if a newer GitHub Release is available
+        if let Some(upd) = self.available_update.clone() {
+            let mut dismiss = false;
+            egui::TopBottomPanel::top("update_banner")
+                .frame(
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(0x2B, 0x22, 0x10))
+                        .inner_margin(egui::Margin::symmetric(14.0, 6.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "NewPipe Win {} is available!",
+                                upd.version
+                            ))
+                            .color(egui::Color32::from_rgb(0xFF, 0xD2, 0x6A))
+                            .strong(),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Download Update")
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(NEWPIPE_RED),
+                            )
+                            .clicked()
+                        {
+                            ctx.open_url(egui::OpenUrl::new_tab(&upd.url));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                });
+            if dismiss {
+                self.available_update = None;
+            }
+        }
 
         egui::CentralPanel::default()
             .frame(

@@ -1,6 +1,11 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::process::{Child, Command};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn locate_mpv() -> PathBuf {
     let exe_dir = std::env::current_exe()
@@ -33,6 +38,8 @@ pub fn play_in_mpv(
 ) -> Result<Child> {
     let mpv = locate_mpv();
     let mut cmd = Command::new(&mpv);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.arg("--ytdl=no")
         .arg(format!("--force-media-title={title}"))
         .arg("--input-ipc-server=\\\\.\\pipe\\newpipe-win-mpv");

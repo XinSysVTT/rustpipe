@@ -2,6 +2,11 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::process::Command;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SearchItem {
@@ -220,12 +225,11 @@ impl NewPipeSidecar {
     }
 
     fn run_cmd(&self, args: &[&str]) -> Result<String> {
-        let output = Command::new(&self.java_path)
-            .arg("-jar")
-            .arg(&self.jar_path)
-            .args(args)
-            .output()
-            .with_context(|| {
+        let mut cmd = Command::new(&self.java_path);
+        cmd.arg("-jar").arg(&self.jar_path).args(args);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let output = cmd.output().with_context(|| {
                 format!(
                     "Failed to run NewPipeExtractor sidecar ('{} -jar {}').",
                     self.java_path.display(),
