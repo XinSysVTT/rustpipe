@@ -13,6 +13,7 @@ mod rss;
 mod settings;
 mod sponsorblock;
 mod stream_proxy;
+mod subtitles;
 mod thumbnails;
 mod updater;
 
@@ -188,6 +189,9 @@ enum BgResult {
         audio_only: bool,
         embed: bool,
         subtitle_url: Option<String>,
+        /// Set when the selected subtitle track could not be prepared; playback
+        /// still starts, but the user is told subtitles were skipped.
+        sub_error: Option<String>,
         resume_seconds: i64,
         result: Result<(String, Option<String>), String>,
     },
@@ -878,6 +882,7 @@ impl NewPipeApp {
                     audio_only,
                     embed,
                     subtitle_url,
+                    sub_error,
                     resume_seconds,
                     result,
                 } => {
@@ -965,7 +970,9 @@ impl NewPipeApp {
                                             self.selected_group.as_deref(),
                                         )
                                         .unwrap_or_default();
-                                    self.status = if resume_seconds > 5 {
+                                    self.status = if let Some(err) = sub_error {
+                                        err
+                                    } else if resume_seconds > 5 {
                                         format!(
                                             "Resuming from {} : {title}",
                                             fmt_duration(Some(resume_seconds))
@@ -1210,10 +1217,10 @@ impl NewPipeApp {
             self.quality
         };
         let audio_lang = Some(d.selected_audio_lang.clone());
-        let sub_url = d
+        let sub = d
             .selected_subtitle_idx
             .and_then(|i| d.stream.subtitles.as_ref().and_then(|s| s.get(i)))
-            .map(|s| s.url.clone());
+            .cloned();
         let resume_seconds = if from_start { 0 } else { d.resume_seconds };
 
         self.play_gen = self.play_gen.wrapping_add(1);
@@ -1224,6 +1231,7 @@ impl NewPipeApp {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let res = pick_stream_urls(stream, pref, audio_lang.as_deref());
+            let (subtitle_url, sub_error) = prepare_subtitle_arg(sub.as_ref(), &url);
             let _ = tx.send(BgResult::PlayResolved {
                 gen,
                 url,
@@ -1231,7 +1239,8 @@ impl NewPipeApp {
                 uploader,
                 audio_only,
                 embed,
-                subtitle_url: sub_url,
+                subtitle_url,
+                sub_error,
                 resume_seconds,
                 result: res,
             });
@@ -1330,6 +1339,7 @@ impl NewPipeApp {
                 audio_only: pref == QualityPref::AudioOnly,
                 embed: false,
                 subtitle_url: None,
+                sub_error: None,
                 resume_seconds,
                 result: res,
             });
@@ -1732,6 +1742,26 @@ fn pick_stream_urls(
     select_stream_urls_with_probe(stream, pref, preferred_audio_lang, |u| {
         url_is_playable(&agent, u)
     })
+}
+
+/// Turns the selected subtitle option into something mpv can actually load.
+/// YouTube serves timedtext tracks as TTML, which mpv cannot parse, so those
+/// get downloaded and converted to a local WebVTT file. Returns
+/// `(subtitle_url, sub_error)`: on success the URL is either the original
+/// (VTT/SRT, passed through) or the converted local file; on failure the URL
+/// is `None` and the error is surfaced to the user instead of failing silently.
+fn prepare_subtitle_arg(
+    sub: Option<&extractor::SubtitleOption>,
+    video_url: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(sub) = sub else {
+        return (None, None);
+    };
+    match subtitles::prepare(sub, video_url) {
+        Ok(Some(path)) => (Some(path.display().to_string()), None),
+        Ok(None) => (Some(sub.url.clone()), None),
+        Err(e) => (None, Some(format!("Subtitles skipped: {e}"))),
+    }
 }
 
 fn fmt_duration(secs: Option<i64>) -> String {
