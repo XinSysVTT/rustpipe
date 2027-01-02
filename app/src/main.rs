@@ -210,6 +210,12 @@ enum BgResult {
         muted: Option<bool>,
         cache_end: f64,
     },
+    NoAudioDetected {
+        gen: u64,
+        url: String,
+        title: String,
+        uploader: String,
+    },
     SponsorSkipped {
         category: String,
     },
@@ -250,6 +256,8 @@ struct NewPipeApp {
     play_in_flight: Option<u64>,
     last_feed_refresh: Option<Instant>,
     eof_handled_gen: Option<u64>,
+    // Video URL for which the automatic muxed-stream no-audio retry already ran
+    noaudio_retry_for: Option<String>,
     watched_urls: HashSet<String>,
     progress_map: HashMap<String, (i64, i64)>,
     dur_req_tx: Sender<String>,
@@ -379,6 +387,7 @@ impl NewPipeApp {
             play_in_flight: None,
             last_feed_refresh: None,
             eof_handled_gen: None,
+            noaudio_retry_for: None,
             watched_urls: HashSet::new(),
             progress_map: HashMap::new(),
             dur_req_tx,
@@ -564,7 +573,14 @@ impl NewPipeApp {
         self.progress_map = self.db.list_progress_map().unwrap_or_default();
     }
 
-    fn start_ipc_poller(&mut self, url: String, gen: u64) {
+    fn start_ipc_poller(
+        &mut self,
+        url: String,
+        gen: u64,
+        verify_audio: bool,
+        title: String,
+        uploader: String,
+    ) {
         if let Some(flag) = self.ipc_stop.take() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -585,6 +601,14 @@ impl NewPipeApp {
             let mut skipped_indices: HashSet<usize> = HashSet::new();
             let mut was_buffering = false;
             let mut spin_frame: usize = 0;
+            // No-audio detection state: once the media is loaded, sample mpv's
+            // active-audio-track property; if it stays "absent" for several
+            // consecutive samples the video is playing without any audio track
+            // (e.g. the separate audio URL failed inside mpv), so signal the UI
+            // to retry with a muxed stream instead of staying silent.
+            let mut audio_confirmed = !verify_audio;
+            let mut audio_absent_streak: u32 = 0;
+            let mut noaudio_sent = false;
             // Give mpv a moment to bind its named pipe
             thread::sleep(Duration::from_millis(1200));
 
@@ -594,6 +618,28 @@ impl NewPipeApp {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
+
+                    if !audio_confirmed && !noaudio_sent && st.duration > 0.0 {
+                        match st.aid {
+                            mpv_ipc::AudioTrackState::Active => {
+                                audio_confirmed = true;
+                            }
+                            mpv_ipc::AudioTrackState::Absent => {
+                                audio_absent_streak += 1;
+                                if audio_absent_streak >= 4 {
+                                    noaudio_sent = true;
+                                    let _ = tx.send(BgResult::NoAudioDetected {
+                                        gen,
+                                        url: url.clone(),
+                                        title: title.clone(),
+                                        uploader: uploader.clone(),
+                                    });
+                                }
+                            }
+                            mpv_ipc::AudioTrackState::Unknown => {}
+                        }
+                    }
+
                     let _ = tx.send(BgResult::PlaybackProgress {
                         gen,
                         url: url.clone(),
@@ -949,7 +995,13 @@ impl NewPipeApp {
                                         self.active_mpv = Some(child);
                                         self.embedded_playing = true;
                                         self.eof_handled_gen = None;
-                                        self.start_ipc_poller(url.clone(), active_gen);
+                                        self.start_ipc_poller(
+                                            url.clone(),
+                                            active_gen,
+                                            !audio_only,
+                                            title.clone(),
+                                            uploader.clone(),
+                                        );
                                     } else {
                                         self.popout_mpvs.push(child);
                                     }
@@ -1060,6 +1112,64 @@ impl NewPipeApp {
                             self.open_video_detail(next.url, &next.title);
                         }
                     }
+                }
+                BgResult::NoAudioDetected {
+                    gen,
+                    url,
+                    title,
+                    uploader,
+                } => {
+                    if gen != self.play_gen {
+                        continue;
+                    }
+                    if self.noaudio_retry_for.as_deref() == Some(url.as_str()) {
+                        self.status = format!("No audio track could be loaded for \"{title}\".");
+                        continue;
+                    }
+                    // The video started playing without any audio track (e.g. the
+                    // separate audio URL expired or failed inside mpv). Retry once
+                    // with a muxed (video+audio) stream, resuming from the current
+                    // position. Needs the detail page, which holds the stream data.
+                    let retry_data = self.detail.as_ref().map(|d| {
+                        (
+                            d.stream.clone(),
+                            Some(d.selected_audio_lang.clone()),
+                            d.selected_subtitle_idx
+                                .and_then(|i| {
+                                    d.stream.subtitles.as_ref().and_then(|s| s.get(i))
+                                })
+                                .map(|s| s.url.clone()),
+                        )
+                    });
+                    let Some((stream, audio_lang, sub_url)) = retry_data else {
+                        self.status = format!("No audio track detected for \"{title}\".");
+                        continue;
+                    };
+                    let pref = self.quality;
+                    let resume_seconds = self.player_pos.max(0.0) as i64;
+                    self.noaudio_retry_for = Some(url.clone());
+                    self.status =
+                        format!("No audio detected — retrying \"{title}\" with muxed stream...");
+                    self.stop_embedded_player();
+                    // stop_embedded_player already bumped play_gen; use it as the retry gen
+                    let gen = self.play_gen;
+                    self.play_in_flight = Some(gen);
+                    self.busy = true;
+                    let tx = self.tx.clone();
+                    thread::spawn(move || {
+                        let res = pick_stream_urls(stream, pref, audio_lang.as_deref(), true);
+                        let _ = tx.send(BgResult::PlayResolved {
+                            gen,
+                            url,
+                            title,
+                            uploader,
+                            audio_only: false,
+                            embed: true,
+                            subtitle_url: sub_url,
+                            resume_seconds,
+                            result: res,
+                        });
+                    });
                 }
                 BgResult::SponsorSkipped { category } => {
                     self.status = format!("SponsorBlock skipped {category} segment");
@@ -1200,6 +1310,8 @@ impl NewPipeApp {
 
     fn play_from_detail(&mut self, audio_only: bool, embed: bool, from_start: bool) {
         let Some(d) = &self.detail else { return };
+        // A user-initiated play gets a fresh no-audio retry budget
+        self.noaudio_retry_for = None;
         let url = d.url.clone();
         let title = d.stream.title.clone().unwrap_or_else(|| "Video".into());
         let uploader = d.stream.uploader.clone().unwrap_or_default();
@@ -1223,7 +1335,7 @@ impl NewPipeApp {
         self.status = format!("Preparing playback for \"{title}\"...");
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let res = pick_stream_urls(stream, pref, audio_lang.as_deref());
+            let res = pick_stream_urls(stream, pref, audio_lang.as_deref(), false);
             let _ = tx.send(BgResult::PlayResolved {
                 gen,
                 url,
@@ -1253,7 +1365,7 @@ impl NewPipeApp {
                 .timeout_read(Duration::from_secs(8))
                 .build();
             let picked: Result<String, String> = if audio_only {
-                pick_stream_urls(stream, QualityPref::AudioOnly, audio_lang.as_deref())
+                pick_stream_urls(stream, QualityPref::AudioOnly, audio_lang.as_deref(), false)
                     .map(|(url, _)| url)
             } else {
                 let mut muxed: Vec<extractor::StreamOption> = stream
@@ -1321,7 +1433,7 @@ impl NewPipeApp {
             let res = sidecar
                 .resolve_stream(&url)
                 .map_err(|e| e.to_string())
-                .and_then(|stream| pick_stream_urls(stream, pref, None));
+                .and_then(|stream| pick_stream_urls(stream, pref, None, false));
             let _ = tx.send(BgResult::PlayResolved {
                 gen,
                 url,
@@ -1573,6 +1685,7 @@ fn select_stream_urls_with_probe(
     stream: StreamResponse,
     pref: QualityPref,
     preferred_audio_lang: Option<&str>,
+    prefer_muxed: bool,
     probe: impl Fn(&str) -> bool,
 ) -> Result<(String, Option<String>), String> {
     let audios = stream.audio_streams.unwrap_or_default();
@@ -1673,6 +1786,50 @@ fn select_stream_urls_with_probe(
         .filter(|v| v.is_video_only == Some(false))
         .collect();
 
+    // No-audio retry: a separate audio track failed to load inside mpv, so prefer
+    // a muxed (video+audio) stream even if it means dropping quality. Audio beats
+    // resolution: a silent 1080p stream is worse than a 360p stream with sound.
+    if prefer_muxed && !muxed_videos.is_empty() {
+        let mut used_uncapped = false;
+        let pool: Vec<&extractor::StreamOption> = match max_h {
+            Some(cap) => {
+                let capped: Vec<&extractor::StreamOption> = muxed_videos
+                    .iter()
+                    .filter(|v| parse_res_height(v.resolution.as_deref()) <= cap)
+                    .copied()
+                    .collect();
+                if capped.is_empty() {
+                    used_uncapped = true;
+                    muxed_videos.clone()
+                } else {
+                    capped
+                }
+            }
+            None => {
+                used_uncapped = true;
+                muxed_videos.clone()
+            }
+        };
+        if let Some(muxed) = pool
+            .iter()
+            .copied()
+            .take(8)
+            .find(|v| probe(&v.url))
+            .or_else(|| pool.first().copied())
+        {
+            eprintln!(
+                "[rustpipe] no-audio retry: selected muxed stream ({}), {}",
+                muxed.resolution.as_deref().unwrap_or("?"),
+                if used_uncapped {
+                    "above quality cap"
+                } else {
+                    "within quality cap"
+                }
+            );
+            return Ok((muxed.url.clone(), None));
+        }
+    }
+
     // Prefer muxed streams if no separate audio passed probe
     let candidates: Vec<&extractor::StreamOption> =
         if best_playable_audio.is_none() && !muxed_videos.is_empty() {
@@ -1701,11 +1858,17 @@ fn select_stream_urls_with_probe(
         }
         // On DASH-only videos (no muxed streams), fall back to the best audio track instead of
         // hard-failing on a transient probe false negative (e.g. CDN quirk / TLS blip / rate limit).
+        // The URL was NOT verified playable, so mpv may open the video silently; the
+        // runtime aid check in the IPC poller catches that and retries with muxed.
         if let Some(unprobed_audio) = matching_audios
             .first()
             .or_else(|| audios.first())
             .map(|a| a.url.clone())
         {
+            eprintln!(
+                "[rustpipe] warning: no muxed stream and no probed audio track; \
+                 falling back to unverified audio URL (silent-play risk)"
+            );
             return Ok((chosen.url.clone(), Some(unprobed_audio)));
         }
         return Err("No playable audio track found for this video.".into());
@@ -1724,12 +1887,13 @@ fn pick_stream_urls(
     stream: StreamResponse,
     pref: QualityPref,
     preferred_audio_lang: Option<&str>,
+    prefer_muxed: bool,
 ) -> Result<(String, Option<String>), String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(8))
         .build();
-    select_stream_urls_with_probe(stream, pref, preferred_audio_lang, |u| {
+    select_stream_urls_with_probe(stream, pref, preferred_audio_lang, prefer_muxed, |u| {
         url_is_playable(&agent, u)
     })
 }
@@ -5591,7 +5755,7 @@ mod tests {
                 },
             ],
         );
-        let (v, a) = select_stream_urls_with_probe(s, QualityPref::Q1080p, None, |_| true).unwrap();
+        let (v, a) = select_stream_urls_with_probe(s, QualityPref::Q1080p, None, false, |_| true).unwrap();
         assert!(v.contains("video%2Fmp4"));
         assert_eq!(a.as_deref(), Some("https://example.com/a140?mime=audio%2Fmp4"));
     }
@@ -5617,7 +5781,7 @@ mod tests {
             audios,
         );
         let (_v, a) =
-            select_stream_urls_with_probe(s, QualityPref::Best, None, |u| u.contains("a6") || u.contains("/v?"))
+            select_stream_urls_with_probe(s, QualityPref::Best, None, false, |u| u.contains("a6") || u.contains("/v?"))
                 .unwrap();
         assert_eq!(a.as_deref(), Some("https://example.com/a6?mime=audio%2Fmp4"));
     }
@@ -5646,10 +5810,65 @@ mod tests {
             }],
         );
         let (v, a) =
-            select_stream_urls_with_probe(s, QualityPref::Best, None, |u| !u.contains("dead_audio"))
+            select_stream_urls_with_probe(s, QualityPref::Best, None, false, |u| !u.contains("dead_audio"))
                 .unwrap();
         assert_eq!(v, "https://example.com/muxed720?mime=video%2Fmp4");
         assert!(a.is_none());
+    }
+
+    #[test]
+    fn no_audio_retry_prefers_muxed_even_above_quality_cap() {
+        // No-audio retry (prefer_muxed=true): audio beats resolution, so a muxed
+        // stream above the quality cap is still preferred over a silent video+audio split.
+        let s = mk_stream(
+            vec![
+                extractor::StreamOption {
+                    url: "https://example.com/vo1080?mime=video%2Fmp4".into(),
+                    resolution: Some("1080p".into()),
+                    is_video_only: Some(true),
+                },
+                extractor::StreamOption {
+                    url: "https://example.com/muxed720?mime=video%2Fmp4".into(),
+                    resolution: Some("720p".into()),
+                    is_video_only: Some(false),
+                },
+            ],
+            vec![extractor::AudioOption {
+                url: "https://example.com/a140?mime=audio%2Fmp4".into(),
+                bitrate: Some(128),
+                track_name: None,
+                locale: None,
+                track_type: Some("ORIGINAL".into()),
+            }],
+        );
+        let (v, a) =
+            select_stream_urls_with_probe(s, QualityPref::Q480p, None, true, |_| true).unwrap();
+        assert_eq!(v, "https://example.com/muxed720?mime=video%2Fmp4");
+        assert!(a.is_none());
+    }
+
+    #[test]
+    fn no_audio_retry_falls_through_when_no_muxed_streams_exist() {
+        // DASH-only video: prefer_muxed has no muxed candidates to offer, so the
+        // normal selection applies (video + best probed audio).
+        let s = mk_stream(
+            vec![extractor::StreamOption {
+                url: "https://example.com/vo1080?mime=video%2Fmp4".into(),
+                resolution: Some("1080p".into()),
+                is_video_only: Some(true),
+            }],
+            vec![extractor::AudioOption {
+                url: "https://example.com/a140?mime=audio%2Fmp4".into(),
+                bitrate: Some(128),
+                track_name: None,
+                locale: None,
+                track_type: Some("ORIGINAL".into()),
+            }],
+        );
+        let (v, a) =
+            select_stream_urls_with_probe(s, QualityPref::Best, None, true, |_| true).unwrap();
+        assert_eq!(v, "https://example.com/vo1080?mime=video%2Fmp4");
+        assert_eq!(a.as_deref(), Some("https://example.com/a140?mime=audio%2Fmp4"));
     }
 
     #[test]
@@ -5668,7 +5887,7 @@ mod tests {
                 track_type: Some("ORIGINAL".into()),
             }],
         );
-        let (v, a) = select_stream_urls_with_probe(s, QualityPref::Best, None, |_| false).unwrap();
+        let (v, a) = select_stream_urls_with_probe(s, QualityPref::Best, None, false, |_| false).unwrap();
         assert_eq!(v, "https://example.com/vo1080?mime=video%2Fmp4");
         assert_eq!(a.as_deref(), Some("https://example.com/a140?mime=audio%2Fmp4"));
 
@@ -5680,7 +5899,7 @@ mod tests {
             }],
             vec![],
         );
-        assert!(select_stream_urls_with_probe(no_audio, QualityPref::Best, None, |_| false).is_err());
+        assert!(select_stream_urls_with_probe(no_audio, QualityPref::Best, None, false, |_| false).is_err());
     }
 
     #[test]

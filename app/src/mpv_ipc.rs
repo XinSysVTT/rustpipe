@@ -18,6 +18,18 @@ pub fn embedded_pipe_path() -> String {
 
 static IPC_LOCK: Mutex<()> = Mutex::new(());
 
+/// State of mpv's active audio track (`aid` property).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AudioTrackState {
+    /// An audio track is active (`aid` is a track id number).
+    Active,
+    /// No audio track is active (`aid` is false): video-only media, or the
+    /// audio file/track failed to load.
+    Absent,
+    /// Property unavailable (player idle or media still loading).
+    Unknown,
+}
+
 pub struct PlaybackState {
     pub pos: f64,
     pub duration: f64,
@@ -28,6 +40,7 @@ pub struct PlaybackState {
     pub volume: Option<f32>,
     pub muted: Option<bool>,
     pub cache_end: f64,
+    pub aid: AudioTrackState,
 }
 
 fn open_pipe_with_retry() -> Option<File> {
@@ -51,7 +64,8 @@ fn send_single_command(payload: &str) {
     let _ = pipe.flush();
 }
 
-/// Fetches playback position, duration, pause, and buffering state over ONE named-pipe connection.
+/// Fetches playback position, duration, pause, buffering state, and active audio
+/// track state over ONE named-pipe connection.
 pub fn get_playback_state() -> Option<PlaybackState> {
     let _guard = IPC_LOCK.lock().ok()?;
     let mut pipe = open_pipe_with_retry()?;
@@ -65,7 +79,8 @@ pub fn get_playback_state() -> Option<PlaybackState> {
         r#"{"command":["get_property","eof-reached"],"request_id":6}"#, "\n",
         r#"{"command":["get_property","volume"],"request_id":7}"#, "\n",
         r#"{"command":["get_property","mute"],"request_id":8}"#, "\n",
-        r#"{"command":["get_property","demuxer-cache-time"],"request_id":9}"#, "\n"
+        r#"{"command":["get_property","demuxer-cache-time"],"request_id":9}"#, "\n",
+        r#"{"command":["get_property","aid"],"request_id":10}"#, "\n"
     );
     pipe.write_all(batch.as_bytes()).ok()?;
     pipe.flush().ok()?;
@@ -80,6 +95,7 @@ pub fn get_playback_state() -> Option<PlaybackState> {
     let mut volume: Option<f32> = None;
     let mut muted: Option<bool> = None;
     let mut cache_end: Option<f64> = None;
+    let mut aid = AudioTrackState::Unknown;
 
     let mut replied_mask: u16 = 0;
     let mut line = String::new();
@@ -126,10 +142,20 @@ pub fn get_playback_state() -> Option<PlaybackState> {
                     replied_mask |= 1 << 8;
                     cache_end = v.get("data").and_then(|d| d.as_f64());
                 }
+                Some(10) => {
+                    replied_mask |= 1 << 9;
+                    // aid is false when no audio track is active, a track-id
+                    // number when audio plays, null/unavailable while idle.
+                    aid = match v.get("data") {
+                        Some(d) if d.as_bool() == Some(false) => AudioTrackState::Absent,
+                        Some(d) if d.as_i64().is_some() => AudioTrackState::Active,
+                        _ => AudioTrackState::Unknown,
+                    };
+                }
                 _ => {}
             }
-            // Exit immediately once all 9 request_ids replied (even on null/property-unavailable)
-            if replied_mask == 0x1FF {
+            // Exit immediately once all 10 request_ids replied (even on null/property-unavailable)
+            if replied_mask == 0x3FF {
                 break;
             }
         }
@@ -145,6 +171,7 @@ pub fn get_playback_state() -> Option<PlaybackState> {
         volume,
         muted,
         cache_end: cache_end.unwrap_or(0.0),
+        aid,
     })
 }
 
